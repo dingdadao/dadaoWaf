@@ -8,7 +8,9 @@
 //! 用 `bundled` 特性把 SQLite 源码编进去，不依赖系统库。
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::{params, Connection};
 
@@ -33,11 +35,13 @@ pub enum StoreError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BanRecord {
     pub ip: String,
-    /// 封禁截止时间（Unix 秒）
+    /// 封禁截止时间（Unix 秒）；永久封禁为 `i64::MAX`
     pub until: i64,
     pub offenses: u32,
     pub score: u32,
     pub reason: String,
+    /// 手动封禁（控制台操作），与自动封禁区分
+    pub manual: bool,
     pub created_at: i64,
 }
 
@@ -345,9 +349,181 @@ pub struct TrafficDay {
     pub blocked: u64,
 }
 
+/// 后台写盘队列容量。打满后入队阻塞等待消费（背压），
+/// 攻击洪峰时不会无限吃内存——代价是极端场景下请求线程短暂等待。
+const WRITE_QUEUE_CAP: usize = 8192;
+/// 批量落盘的最大等待时间。开启后台写盘后，事件最多延迟这么久才对查询可见。
+const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+/// 单次事务批量写入的上限。攒批换吞吐，但也要限制事务持锁时长。
+const WRITE_BATCH_MAX: usize = 512;
+
+/// 后台写盘的任务单元。Box 大包小，避免 enum 尺寸按最大变体对齐
+enum WriteOp {
+    Event(Box<Event>),
+    Ban(BanRecord, i64),
+}
+
+/// 在指定连接上写入一条事件（不加锁，调用方持有锁或处于事务内）。
+fn insert_event_conn(conn: &Connection, event: &Event) -> Result<i64, StoreError> {
+    conn.execute(
+        r#"
+        INSERT INTO events (ts, kind, client_ip, app, host, path, rules, score, action,
+                            request_id, method, query, ua, rule_names, risk_tags, headers)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        "#,
+        params![
+            event.ts,
+            event.kind.as_str(),
+            event.client_ip,
+            event.app,
+            event.host,
+            event.path,
+            event.rules,
+            event.score,
+            event.action,
+            event.request_id,
+            event.method,
+            event.query,
+            event.user_agent,
+            event.rule_names,
+            event.risk_tags,
+            event.headers
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// 封禁过期后仍保留记录的时间，用于重犯加重。
+///
+/// 与 `homewaf_acl::ban` 里的同名保留期保持一致：一边删一边留，
+/// 会出现「内存里记得这人犯过、库里已经忘了」的分裂。
+pub const BAN_RETENTION_SECS: i64 = 7 * 86_400;
+
+/// 一条封禁历史记录（含已过期但未超出保留期的）。
+///
+/// 比 [`BanRecord`] 多带 `updated_at`：控制台要算「本次封禁时长」，
+/// 而这个值等于 `until - updated_at`，光有 `created_at`（首次被封时间）算不出来。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BanHistoryRow {
+    pub ip: String,
+    pub until: i64,
+    pub offenses: u32,
+    pub score: u32,
+    pub reason: String,
+    /// 手动封禁
+    pub manual: bool,
+    /// 已被手动解封（记录保留，`until` 仍是原本的截止时间）
+    pub revoked: bool,
+    /// 首次被封时间
+    pub created_at: i64,
+    /// 最近一次封禁（或延长）的时间
+    pub updated_at: i64,
+}
+
+/// 在指定连接上写入或更新一条封禁（不加锁，调用方持有锁或处于事务内）。
+fn upsert_ban_conn(conn: &Connection, record: &BanRecord, now: i64) -> Result<(), StoreError> {
+    conn.execute(
+        r#"
+        INSERT INTO bans (ip, until, offenses, score, reason, manual, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+        ON CONFLICT(ip) DO UPDATE SET
+            until      = excluded.until,
+            offenses   = excluded.offenses,
+            score      = excluded.score,
+            reason     = excluded.reason,
+            manual     = excluded.manual,
+            -- 新的封禁落下来就意味着「又开始封了」，解封标记必须清掉，
+            -- 否则这条记录会一直是 revoked，重启后也不会恢复
+            revoked    = 0,
+            updated_at = excluded.updated_at
+        "#,
+        params![
+            record.ip,
+            record.until,
+            record.offenses,
+            record.score,
+            record.reason,
+            record.manual as i32,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
 /// SQLite 存储。
 pub struct Store {
-    conn: Mutex<Connection>,
+    /// 后台写线程与请求线程共用同一把锁，所以包一层 Arc 让线程可以持有
+    conn: Arc<Mutex<Connection>>,
+    /// 后台写盘通道。`Some` 时 insert_event / upsert_ban 只入队，
+    /// 由专用线程批量落库，不再阻塞请求线程
+    writer: Mutex<Option<mpsc::SyncSender<WriteOp>>>,
+    /// 已入队但未落盘的条数。退出前 flush_writes 等它归零，避免丢事件
+    pending_writes: Arc<AtomicUsize>,
+}
+
+/// 后台写盘线程：攒批 + 整事务提交。
+///
+/// 拦截路径是攻击洪峰时最热的路径，逐条同步 INSERT 会把全局锁竞争
+/// 拖回请求线程。攒成一个事务后 SQLite 只写一次 WAL，吞吐高一个量级。
+fn writer_loop(
+    conn: Arc<Mutex<Connection>>,
+    rx: mpsc::Receiver<WriteOp>,
+    pending: Arc<AtomicUsize>,
+) {
+    let mut buf: Vec<WriteOp> = Vec::with_capacity(256);
+    loop {
+        match rx.recv_timeout(WRITE_FLUSH_INTERVAL) {
+            Ok(op) => buf.push(op),
+            // 超时只是到点刷盘，不是退出
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // 通道关闭（进程退出路径）：把剩余的全部写完再退出
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                while let Ok(op) = rx.try_recv() {
+                    buf.push(op);
+                }
+            }
+        }
+        while buf.len() < WRITE_BATCH_MAX {
+            match rx.try_recv() {
+                Ok(op) => buf.push(op),
+                Err(_) => break,
+            }
+        }
+        if buf.is_empty() {
+            // 只有 Disconnected 会走到这（正常路径 recv_timeout 阻塞等待）；
+            // pending 里未落盘的条目都还在 rx/buf 里， drain 干净再退出
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Ok(op) => buf.push(op),
+                Err(mpsc::TryRecvError::Empty) => continue,
+            }
+        }
+
+        let count = buf.len();
+        let result = conn
+            .lock()
+            .map_err(|_| StoreError::Poisoned)
+            .and_then(|c| {
+                let tx = c.unchecked_transaction()?;
+                for op in &buf {
+                    match op {
+                        WriteOp::Event(e) => {
+                            insert_event_conn(&c, e)?;
+                        }
+                        WriteOp::Ban(record, now) => {
+                            upsert_ban_conn(&c, record, *now)?;
+                        }
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            });
+        if let Err(e) = result {
+            tracing::warn!(error = %e, batch = count, "批量落盘失败");
+        }
+        pending.fetch_sub(count, Ordering::SeqCst);
+        buf.clear();
+    }
 }
 
 impl Store {
@@ -355,7 +531,9 @@ impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
         let store = Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            writer: Mutex::new(None),
+            pending_writes: Arc::new(AtomicUsize::new(0)),
         };
         store.migrate()?;
         Ok(store)
@@ -365,10 +543,53 @@ impl Store {
     pub fn open_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
         let store = Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            writer: Mutex::new(None),
+            pending_writes: Arc::new(AtomicUsize::new(0)),
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// 启用后台异步写盘：此后 insert_event / upsert_ban 只入队，
+    /// 由专用线程每 200ms 或攒满 512 条整事务批量落库。
+    ///
+    /// 拦截路径是攻击洪峰时最热的路径，逐条同步 INSERT 会阻塞请求线程。
+    /// 幂等：重复调用直接返回。
+    pub fn enable_background_writer(&self) -> Result<(), StoreError> {
+        let mut slot = self.writer.lock().map_err(|_| StoreError::Poisoned)?;
+        if slot.is_some() {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAP);
+        let conn = self.conn.clone();
+        let pending = self.pending_writes.clone();
+        std::thread::Builder::new()
+            .name("homewaf-store-writer".to_string())
+            .spawn(move || writer_loop(conn, rx, pending))
+            .map_err(|e| StoreError::Encode(format!("启动写盘线程失败：{e}")))?;
+        *slot = Some(tx);
+        tracing::info!("后台写盘已启用");
+        Ok(())
+    }
+
+    /// 等待队列中的所有写入落盘（最多等 `timeout`）。进程退出前调用，避免丢事件。
+    pub fn flush_writes(&self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while self.pending_writes.load(Ordering::SeqCst) > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 入队一条写操作；队列满时阻塞等待消费（背压）。
+    fn enqueue(&self, tx: &mpsc::SyncSender<WriteOp>, op: WriteOp) {
+        self.pending_writes.fetch_add(1, Ordering::SeqCst);
+        if tx.send(op).is_err() {
+            // 通道已关闭（仅在异常退出路径）：计数回退，数据由调用方决定
+            self.pending_writes.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// 借出连接执行一段操作。给子模块用，避免把 `conn` 暴露成 pub。
@@ -393,6 +614,8 @@ impl Store {
                 offenses   INTEGER NOT NULL DEFAULT 1,
                 score      INTEGER NOT NULL DEFAULT 0,
                 reason     TEXT NOT NULL DEFAULT '',
+                manual     INTEGER NOT NULL DEFAULT 0,
+                revoked    INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -561,6 +784,11 @@ impl Store {
         // 窗口去重用的哈希集合列（v0.3 新增）。老行是 NULL，读取时降级用明细 JSON。
         ensure_column(&conn, "traffic_minutes", "ip_hashes", "BLOB");
         ensure_column(&conn, "traffic_minutes", "visitor_hashes", "BLOB");
+        // 封禁来源标记：手动封禁与自动封禁要区分，老库补 0 即视为自动封禁。
+        ensure_column(&conn, "bans", "manual", "INTEGER NOT NULL DEFAULT 0");
+        // 解封标记。不用删除记录的方式解封：历史要留着；也不用把 until 拨到
+        // 现在，那样「本来要封到几点」这个信息就没了。单独一列最省事。
+        ensure_column(&conn, "bans", "revoked", "INTEGER NOT NULL DEFAULT 0");
         Ok(())
     }
 
@@ -569,37 +797,24 @@ impl Store {
     // ============================================================
 
     /// 写入或更新一条封禁。
+    ///
+    /// 后台写盘启用时只入队，最多延迟 WRITE_FLUSH_INTERVAL 落库；
+    /// 封禁的内存态（BanTable）立即生效，这里只是重启恢复的持久化副本。
     pub fn upsert_ban(&self, record: &BanRecord, now: i64) -> Result<(), StoreError> {
+        if let Some(tx) = self.writer.lock().map_err(|_| StoreError::Poisoned)?.as_ref() {
+            self.enqueue(tx, WriteOp::Ban(record.clone(), now));
+            return Ok(());
+        }
         let conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
-        conn.execute(
-            r#"
-            INSERT INTO bans (ip, until, offenses, score, reason, created_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
-            ON CONFLICT(ip) DO UPDATE SET
-                until      = excluded.until,
-                offenses   = excluded.offenses,
-                score      = excluded.score,
-                reason     = excluded.reason,
-                updated_at = excluded.updated_at
-            "#,
-            params![
-                record.ip,
-                record.until,
-                record.offenses,
-                record.score,
-                record.reason,
-                now
-            ],
-        )?;
-        Ok(())
+        upsert_ban_conn(&conn, record, now)
     }
 
     /// 加载所有未过期的封禁。
     pub fn load_active_bans(&self, now: i64) -> Result<Vec<BanRecord>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT ip, until, offenses, score, reason, created_at
-             FROM bans WHERE until > ?1 ORDER BY until DESC",
+            "SELECT ip, until, offenses, score, reason, manual, created_at
+             FROM bans WHERE until > ?1 AND revoked = 0 ORDER BY until DESC",
         )?;
         let rows = stmt.query_map(params![now], |row| {
             Ok(BanRecord {
@@ -608,7 +823,8 @@ impl Store {
                 offenses: row.get(2)?,
                 score: row.get(3)?,
                 reason: row.get(4)?,
-                created_at: row.get(5)?,
+                manual: row.get::<_, i64>(5)? != 0,
+                created_at: row.get(6)?,
             })
         })?;
         let mut out = Vec::new();
@@ -625,11 +841,100 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// 清理已过期的封禁记录，返回删除条数。
+    /// 解除封禁但保留历史记录。
+    ///
+    /// 控制台「解封」用这个而不是 [`delete_ban`](Self::delete_ban)：
+    /// 一删了之会让封禁历史凭空消失，看不出「这个 IP 被处理过几次」。
+    /// `until` 保持不动，历史里还能看到「本来要封到几点」。
+    pub fn revoke_ban(&self, ip: &str, now: i64) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
+        let n = conn.execute(
+            "UPDATE bans SET revoked = 1 WHERE ip = ?1 AND revoked = 0 AND until > ?2",
+            params![ip, now],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 加载保留期内的封禁记录（含已过期但未超保留期的）。
+    ///
+    /// 启动恢复必须用这个而不是 [`load_active_bans`](Self::load_active_bans)：
+    /// 过期记录的 `offenses` 是下次封多久的唯一依据，只恢复未过期的会让
+    /// 重启变成洗白手段。
+    pub fn load_bans_history(&self, now: i64) -> Result<Vec<BanRecord>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT ip, until, offenses, score, reason, manual, created_at
+             FROM bans WHERE until > ?1 AND revoked = 0 ORDER BY until DESC",
+        )?;
+        let rows = stmt.query_map(params![now - BAN_RETENTION_SECS], |row| {
+            Ok(BanRecord {
+                ip: row.get(0)?,
+                until: row.get(1)?,
+                offenses: row.get(2)?,
+                score: row.get(3)?,
+                reason: row.get(4)?,
+                manual: row.get::<_, i64>(5)? != 0,
+                created_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 清理超出保留期的封禁记录，返回删除条数。
+    ///
+    /// 注意不是「一过期就删」：`offenses` 要留着给重犯加重用，
+    /// 只清掉过期超过 `BAN_RETENTION_SECS` 的老账。
     pub fn cleanup_bans(&self, now: i64) -> Result<usize, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
-        let n = conn.execute("DELETE FROM bans WHERE until <= ?1", params![now])?;
+        let n = conn.execute(
+            "DELETE FROM bans WHERE until <= ?1",
+            params![now - BAN_RETENTION_SECS],
+        )?;
         Ok(n)
+    }
+
+    /// 列出保留期内的全部封禁记录，生效中的排在前面。
+    ///
+    /// 与 [`load_active_bans`](Self::load_active_bans) 的区别是**不过滤过期**：
+    /// 控制台要看到历史，否则一个 IP 被反复封禁也看不出规律。
+    pub fn list_ban_history(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<BanHistoryRow>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT ip, until, offenses, score, reason, manual, revoked, created_at, updated_at
+             FROM bans
+             WHERE until > ?1
+             ORDER BY (revoked = 0 AND until > ?2) DESC, updated_at DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![now - BAN_RETENTION_SECS, now, limit as i64],
+            |row| {
+                Ok(BanHistoryRow {
+                    ip: row.get(0)?,
+                    until: row.get(1)?,
+                    offenses: row.get(2)?,
+                    score: row.get(3)?,
+                    reason: row.get(4)?,
+                    manual: row.get::<_, i64>(5)? != 0,
+                    revoked: row.get::<_, i64>(6)? != 0,
+                    created_at: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// 封禁总数（含已过期）。
@@ -644,34 +949,16 @@ impl Store {
     // ============================================================
 
     /// 写入一条事件。
+    ///
+    /// 后台写盘启用时只入队，最多延迟 WRITE_FLUSH_INTERVAL 对查询可见；
+    /// 此时返回的 id 是占位值 0（真实 id 由后台生成），调用方不要依赖它。
     pub fn insert_event(&self, event: &Event) -> Result<i64, StoreError> {
+        if let Some(tx) = self.writer.lock().map_err(|_| StoreError::Poisoned)?.as_ref() {
+            self.enqueue(tx, WriteOp::Event(Box::new(event.clone())));
+            return Ok(0);
+        }
         let conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
-        conn.execute(
-            r#"
-            INSERT INTO events (ts, kind, client_ip, app, host, path, rules, score, action,
-                                request_id, method, query, ua, rule_names, risk_tags, headers)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-            "#,
-            params![
-                event.ts,
-                event.kind.as_str(),
-                event.client_ip,
-                event.app,
-                event.host,
-                event.path,
-                event.rules,
-                event.score,
-                event.action,
-                event.request_id,
-                event.method,
-                event.query,
-                event.user_agent,
-                event.rule_names,
-                event.risk_tags,
-                event.headers
-            ],
-        )?;
-        Ok(conn.last_insert_rowid())
+        insert_event_conn(&conn, event)
     }
 
     /// 最近的若干条事件（按时间倒序）。
@@ -1562,6 +1849,7 @@ mod tests {
             offenses: 1,
             score: 50,
             reason: "sqli".to_string(),
+            manual: false,
             created_at: NOW,
         }
     }
@@ -1618,14 +1906,125 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_removes_expired() {
+    fn revoke_ban_keeps_history() {
+        // 解封不能把记录删掉：控制台要看到「这个 IP 被处理过」
+        let s = store();
+        s.upsert_ban(&ban("203.0.113.9", NOW + 300), NOW).unwrap();
+
+        assert!(s.revoke_ban("203.0.113.9", NOW + 60).unwrap());
+        assert!(s.load_active_bans(NOW + 60).unwrap().is_empty(), "解封后不再拦");
+
+        let history = s.list_ban_history(NOW + 60, 10).unwrap();
+        assert_eq!(history.len(), 1, "历史记录仍在");
+        assert!(history[0].revoked);
+        assert_eq!(history[0].until, NOW + 300, "原始截止时间要保留");
+        assert!(!s.revoke_ban("203.0.113.9", NOW + 60).unwrap(), "重复解封 no-op");
+
+        // 解封记录不该被启动恢复成封禁
+        assert!(s.load_bans_history(NOW + 60).unwrap().is_empty());
+
+        // 同一个 IP 再被封时，解封标记必须被清掉
+        s.upsert_ban(&ban("203.0.113.9", NOW + 600), NOW + 120)
+            .unwrap();
+        assert!(!s.list_ban_history(NOW + 120, 10).unwrap()[0].revoked);
+        assert_eq!(s.load_active_bans(NOW + 120).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn manual_flag_round_trips() {
+        let s = store();
+        let mut record = ban("203.0.113.9", NOW + 300);
+        record.manual = true;
+        record.reason = "攻击控制台".into();
+        s.upsert_ban(&record, NOW).unwrap();
+
+        let row = &s.list_ban_history(NOW, 10).unwrap()[0];
+        assert!(row.manual, "手动封禁标记要能落库再读回来");
+        assert_eq!(row.reason, "攻击控制台");
+        assert!(s.load_active_bans(NOW).unwrap()[0].manual);
+    }
+
+    #[test]
+    fn cleanup_keeps_recently_expired_bans() {
+        // 过期不等于可删：offenses 要留着给重犯加重用，
+        // 一过期就删等于让「重启/清理」变成洗白手段
         let s = store();
         s.upsert_ban(&ban("203.0.113.1", NOW - 10), NOW).unwrap();
         s.upsert_ban(&ban("203.0.113.2", NOW + 300), NOW).unwrap();
 
         let removed = s.cleanup_bans(NOW).unwrap();
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 0, "刚过期的记录应保留");
+        assert_eq!(s.ban_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn cleanup_removes_bans_beyond_retention() {
+        let s = store();
+        s.upsert_ban(&ban("203.0.113.1", NOW - BAN_RETENTION_SECS - 1), NOW)
+            .unwrap();
+        s.upsert_ban(&ban("203.0.113.2", NOW + 300), NOW).unwrap();
+
+        let removed = s.cleanup_bans(NOW).unwrap();
+        assert_eq!(removed, 1, "只清超出保留期的");
         assert_eq!(s.ban_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn history_includes_expired_but_not_ancient() {
+        let s = store();
+        s.upsert_ban(&ban("203.0.113.1", NOW - 10), NOW).unwrap();
+        s.upsert_ban(&ban("203.0.113.2", NOW - BAN_RETENTION_SECS - 1), NOW)
+            .unwrap();
+        s.upsert_ban(&ban("203.0.113.3", NOW + 300), NOW).unwrap();
+
+        let history = s.load_bans_history(NOW).unwrap();
+        let ips: Vec<&str> = history.iter().map(|b| b.ip.as_str()).collect();
+        assert!(
+            ips.contains(&"203.0.113.1"),
+            "过期但在保留期内的记录要恢复重犯次数"
+        );
+        assert!(ips.contains(&"203.0.113.3"));
+        assert!(!ips.contains(&"203.0.113.2"), "超保留期的不该恢复");
+
+        // 与 load_active_bans 的区别：后者只给生效中的
+        assert_eq!(s.load_active_bans(NOW).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn list_ban_history_orders_active_first() {
+        let s = store();
+        // 过期但在保留期内
+        s.upsert_ban(&ban("203.0.113.1", NOW - 10), NOW).unwrap();
+        // 生效中，且更新得更晚
+        s.upsert_ban(&ban("203.0.113.2", NOW + 300), NOW + 100)
+            .unwrap();
+
+        let rows = s.list_ban_history(NOW, 10).unwrap();
+        assert_eq!(rows.len(), 2, "过期但在保留期内的也要给控制台看");
+        assert_eq!(rows[0].ip, "203.0.113.2", "生效中的排前面");
+        assert_eq!(rows[1].ip, "203.0.113.1");
+        // updated_at 用于算本次封禁时长
+        assert_eq!(rows[0].updated_at, NOW + 100);
+    }
+
+    #[test]
+    fn list_ban_history_respects_limit_and_retention() {
+        let s = store();
+        for i in 0..5 {
+            s.upsert_ban(&ban(&format!("203.0.113.{i}"), NOW + 300), NOW)
+                .unwrap();
+        }
+        // 超保留期的老账不进历史列表
+        s.upsert_ban(
+            &ban("198.51.100.1", NOW - BAN_RETENTION_SECS - 1),
+            NOW,
+        )
+        .unwrap();
+
+        assert_eq!(s.list_ban_history(NOW, 3).unwrap().len(), 3, "limit 生效");
+        let all = s.list_ban_history(NOW, 100).unwrap();
+        assert_eq!(all.len(), 5);
+        assert!(!all.iter().any(|r| r.ip == "198.51.100.1"));
     }
 
     #[test]
@@ -1651,6 +2050,38 @@ mod tests {
         assert_eq!(events[0].risk_tags, "fingerprint_forged,challenge_failed");
         assert_eq!(events[0].host, "nas.home.lan");
         assert_eq!(events[0].headers, "host: nas.home.lan\ncookie: a=1\n");
+    }
+
+    #[test]
+    fn background_writer_flushes_queued_events_and_bans() {
+        let s = store();
+        s.enable_background_writer().expect("启用后台写盘");
+        // 幂等：重复启用不应再起线程
+        s.enable_background_writer().expect("重复启用应无害");
+
+        let e = Event::new(NOW, EventKind::Detect, "203.0.113.7")
+            .with_path("/api")
+            .with_action("block");
+        // 入队即返回，id 是占位值
+        assert_eq!(s.insert_event(&e).unwrap(), 0);
+
+        let ban = BanRecord {
+            ip: "203.0.113.7".into(),
+            until: NOW + 600,
+            offenses: 1,
+            score: 50,
+            reason: "auto".into(),
+            manual: false,
+            created_at: NOW,
+        };
+        s.upsert_ban(&ban, NOW).unwrap();
+
+        s.flush_writes(Duration::from_secs(3));
+
+        let events = s.recent_events(10).unwrap();
+        assert_eq!(events.len(), 1, "事件应已批量落库");
+        assert_eq!(events[0].client_ip, "203.0.113.7");
+        assert_eq!(s.ban_count().unwrap(), 1, "封禁应已批量落库");
     }
 
     #[test]

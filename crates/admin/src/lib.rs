@@ -1255,7 +1255,9 @@ fn upstream_geos(
 fn ip_rows(ctx: &AdminState, pairs: &[(String, usize)], since: i64, until: i64) -> Vec<IpRow> {
     let parsed: Vec<Option<IpAddr>> = pairs.iter().map(|(ip, _)| ip.parse().ok()).collect();
     let query: Vec<IpAddr> = parsed.iter().flatten().copied().collect();
-    let mut geos = ctx.geoip.lookup_detailed_batch(&query).into_iter();
+    // 只读缓存，在线补充交给后台线程——不能在请求路径上等 ip-api.com
+    let mut geos = ctx.geoip.lookup_cached_batch(&query).into_iter();
+    ctx.geoip.request_enrichment(&query);
     let ips: Vec<String> = pairs.iter().map(|(ip, _)| ip.clone()).collect();
     let upstream = upstream_geos(ctx, &ips, since, until);
     pairs
@@ -1280,7 +1282,8 @@ fn events_with_geo(ctx: &AdminState, events: Vec<homewaf_store::Event>) -> Vec<s
     let secret = secret_header_of(ctx);
     let parsed: Vec<Option<IpAddr>> = events.iter().map(|e| e.client_ip.parse().ok()).collect();
     let query: Vec<IpAddr> = parsed.iter().flatten().copied().collect();
-    let mut geos = ctx.geoip.lookup_detailed_batch(&query).into_iter();
+    let mut geos = ctx.geoip.lookup_cached_batch(&query).into_iter();
+    ctx.geoip.request_enrichment(&query);
     events
         .into_iter()
         .zip(parsed)
@@ -1668,11 +1671,8 @@ async fn attack_overview(
         .collect();
     let state = ctx.shared.load_full();
     let rules = rule_hits(&state, &ctx.store, since, until, 10);
-    let banned = ctx
-        .store
-        .load_active_bans(now)
-        .map(|b| b.len())
-        .unwrap_or(0);
+    // 内存态比数据库准：刚封的还没落盘，已过期的可能还留着记录
+    let banned = ctx.bans.active_count(now.max(0) as u64);
 
     Json(AttackOverview {
         generated_at: now,
@@ -3150,9 +3150,23 @@ pub fn migrate_legacy_acl(store: &Store) -> Result<(), String> {
 struct BanView {
     ip: String,
     until: i64,
+    /// 剩余秒数；永久封禁恒为 0，看 `permanent`
     remaining_secs: u64,
+    /// 第几次被封
     offenses: u32,
+    /// 本次封禁时长（秒）；永久封禁为 null
+    duration_secs: Option<u64>,
     reason: String,
+    /// 手动封禁
+    manual: bool,
+    /// 是否仍在封禁中（false = 历史记录）
+    active: bool,
+    /// 已被手动解封（记录保留）
+    revoked: bool,
+    /// 永久封禁
+    permanent: bool,
+    /// 首次被封时间
+    created_at: i64,
 }
 
 async fn list_bans(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
@@ -3160,22 +3174,72 @@ async fn list_bans(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
         return unauthorized();
     }
     let now = homewaf_acl::now_unix();
-    match ctx.store.load_active_bans(now) {
-        Ok(bans) => {
-            let view: Vec<BanView> = bans
-                .into_iter()
-                .map(|b| BanView {
-                    remaining_secs: (b.until - now).max(0) as u64,
-                    ip: b.ip,
-                    until: b.until,
-                    offenses: b.offenses,
-                    reason: b.reason,
-                })
-                .collect();
-            Json(view).into_response()
+    let now_u = now.max(0) as u64;
+
+    let mut view: Vec<BanView> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 库里保留期内的全部记录（含已过期）。带 created_at / updated_at，
+    // 才能算出「本次封禁时长」= until - updated_at。
+    match ctx.store.list_ban_history(now, 300) {
+        Ok(rows) => {
+            for r in rows {
+                let permanent = homewaf_acl::is_permanent(r.until.max(0) as u64);
+                let active = r.until > now && !r.revoked;
+                let duration = if permanent {
+                    None
+                } else {
+                    Some((r.until - r.updated_at).max(0) as u64)
+                };
+                seen.insert(r.ip.clone());
+                view.push(BanView {
+                    remaining_secs: (r.until - now).max(0) as u64,
+                    manual: r.manual,
+                    ip: r.ip,
+                    until: r.until,
+                    offenses: r.offenses,
+                    duration_secs: duration,
+                    reason: r.reason,
+                    active,
+                    revoked: r.revoked,
+                    permanent,
+                    created_at: r.created_at,
+                });
+            }
         }
-        Err(e) => internal(e).into_response(),
+        Err(e) => return internal(e).into_response(),
     }
+
+    // 内存中已有、但还没落盘的（异步批量写有延迟），补到最前面
+    let mut fresh: Vec<BanView> = ctx
+        .bans
+        .snapshot(now_u)
+        .into_iter()
+        .filter(|b| !seen.contains(&b.ip.to_string()))
+        .map(|b| BanView {
+            ip: b.ip.to_string(),
+            until: b.until as i64,
+            remaining_secs: b.until.saturating_sub(now_u),
+            offenses: b.offenses,
+            duration_secs: if b.permanent {
+                None
+            } else {
+                Some(b.until.saturating_sub(b.banned_at))
+            },
+            reason: if b.manual {
+                "manual".to_string()
+            } else {
+                "自动封禁".to_string()
+            },
+            manual: b.manual,
+            active: true,
+            revoked: false,
+            permanent: b.permanent,
+            created_at: b.created_at as i64,
+        })
+        .collect();
+    fresh.append(&mut view);
+    Json(fresh).into_response()
 }
 
 async fn unban(State(ctx): State<Ctx>, headers: HeaderMap, Path(ip): Path<String>) -> Response {
@@ -3187,7 +3251,12 @@ async fn unban(State(ctx): State<Ctx>, headers: HeaderMap, Path(ip): Path<String
     };
 
     ctx.bans.unban(addr);
-    match ctx.store.delete_ban(&ip) {
+    // 归一化键与原始地址各撤一遍：新数据按 IPv6 /64 前缀落库，
+    // 老数据是原始地址，只撤一种会在列表里留下解不掉的残影。
+    // 用 revoke 而不是 delete：封禁历史要留着，否则「被处理过几次」就断档了。
+    let now = homewaf_acl::now_unix();
+    let _ = ctx.store.revoke_ban(&ctx.bans.key_of(addr).to_string(), now);
+    match ctx.store.revoke_ban(&ip, now) {
         Ok(_) => Json(serde_json::json!({"ok": true})).into_response(),
         Err(e) => internal(e).into_response(),
     }
@@ -3199,6 +3268,9 @@ struct BanCreate {
     /// 封禁时长（秒），默认 1 小时
     #[serde(default)]
     duration_secs: Option<u64>,
+    /// 永久封禁，优先级高于 `duration_secs`
+    #[serde(default)]
+    permanent: bool,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -3217,21 +3289,34 @@ async fn create_ban(
         return (StatusCode::BAD_REQUEST, "IP 格式非法").into_response();
     };
     let now = homewaf_acl::now_unix().max(0) as u64;
-    let duration = body.duration_secs.unwrap_or(3_600).clamp(60, 30 * 86_400);
-    let until = now + duration;
+
+    let (until, duration): (u64, Option<u64>) = if body.permanent {
+        (homewaf_acl::PERMANENT_UNTIL, None)
+    } else {
+        let d = body.duration_secs.unwrap_or(3_600).clamp(60, 30 * 86_400);
+        (now.saturating_add(d), Some(d))
+    };
+
     let reason = body
         .reason
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| "manual".to_string());
 
-    ctx.bans.manual_ban(addr, until, 1, now);
+    // 重犯次数要接着往下数，否则手动封一个已被封过 3 次的 IP 会把它重置成 1，
+    // 下一次自动封禁又从第一档时长开始
+    let key = ctx.bans.key_of(addr);
+    let offenses = ctx.bans.offenses_of(addr).saturating_add(1);
+
+    ctx.bans.manual_ban(addr, until, offenses, now);
     let record = homewaf_store::BanRecord {
-        ip: addr.to_string(),
+        // 与自动封禁存同一种键，避免同一 IP 在列表里出现两行
+        ip: key.to_string(),
         until: until as i64,
-        offenses: 1,
+        offenses,
         score: 0,
         reason: reason.clone(),
+        manual: true,
         created_at: now as i64,
     };
     if let Err(e) = ctx.store.upsert_ban(&record, now as i64) {
@@ -3242,7 +3327,9 @@ async fn create_ban(
         "ok": true,
         "ip": record.ip,
         "until": until,
+        "permanent": body.permanent,
         "duration_secs": duration,
+        "offenses": offenses,
         "reason": reason,
     }))
     .into_response()
@@ -3617,6 +3704,9 @@ fn log_app_dirs(base: &std::path::Path) -> Vec<String> {
 /// 读文件末尾最多 `max_bytes` 字节并按行切分。
 ///
 /// 首行可能被截断（从中间开始），直接丢弃，避免解析出半个 JSON。
+/// 截断点还可能正好落在**多字节 UTF-8 字符中间**——按字节切开后不能反过来
+/// 要求整段是合法 UTF-8（日志里有中文，见「无可用上游」这类 WARN），
+/// 所以用 lossy 解码：只坏掉首行的头一个字符，而那行本来就要丢。
 fn read_tail_lines(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
@@ -3625,9 +3715,10 @@ fn read_tail_lines(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Ve
     if truncated {
         f.seek(SeekFrom::Start(len - max_bytes))?;
     }
-    let mut buf = String::new();
-    f.read_to_string(&mut buf)?;
-    let mut lines: Vec<String> = buf.lines().map(|s| s.to_string()).collect();
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
     if truncated && !lines.is_empty() {
         lines.remove(0);
     }
@@ -3936,11 +4027,7 @@ async fn system_info(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     let acl_rules = ctx.store.list_acl_rules().map(|v| v.len()).unwrap_or(0);
     let custom_rules = load_custom_rules(&ctx.store).map(|v| v.len()).unwrap_or(0);
     let events = ctx.store.event_count().unwrap_or(0);
-    let active_bans = ctx
-        .store
-        .load_active_bans(now)
-        .map(|v| v.len())
-        .unwrap_or(0);
+    let active_bans = ctx.bans.active_count(now.max(0) as u64);
 
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -6865,6 +6952,103 @@ mod tests {
         assert!(r.top_ips[0].geo.is_none(), "未配置 mmdb 时不做归属地");
     }
 
+    /// 日志按时间倒序读取；截断点落在多字节字符中间时不能报错。
+    ///
+    /// 真实场景：/opt/homewaf/data/logs 里单个应用的访问日志早就过了 2MB，
+    /// 尾部截断的字节偏移正好切在中文（如「无可用上游」）中间时，
+    /// 原来用 `read_to_string` 会整体失败 → 控制台「日志」页直接报
+    /// 「读取日志失败：stream did not contain valid UTF-8」。
+    #[test]
+    fn log_tail_survives_multibyte_cut() {
+        let dir = std::env::temp_dir().join(format!("hw-log-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("access.2026-11-01.log");
+
+        // 每行 8 个汉字（24 字节），外加换行
+        let mut content = String::new();
+        for i in 0..200 {
+            content.push_str(&format!("{{\"n\":{i},\"msg\":\"无可用上游返回固定错误页\"}}\n"));
+        }
+        std::fs::write(&file, &content).unwrap();
+
+        // 取一个必然切在字符中间的字节数：总长 - 24*3 - 1（落在汉字内部）
+        let total = content.len() as u64;
+        let max_bytes = total - 75;
+        let lines = read_tail_lines(&file, max_bytes).expect("截断读取不应报错");
+        assert!(!lines.is_empty());
+        // 首行被丢弃后，剩下的每一行都应是完整 JSON
+        for l in &lines {
+            assert!(l.ends_with('}'), "尾部行应为完整 JSON：{l}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 日志接口全链路：鉴权 → 按「类型/应用」两级目录找最新文件 → 合并倒序。
+    ///
+    /// 这条路径是运维页「日志」标签的唯一样例来源，回归时最容易在
+    /// 「目录结构 / 返回字段名」上和前端对不上，所以钉死返回结构。
+    #[tokio::test]
+    async fn logs_api_reads_split_layout() {
+        use axum::body::to_bytes;
+
+        let root = std::env::temp_dir().join(format!("hw-logs-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (app, ts) in [("nas", "2026-11-01T10:00:00Z"), ("blog", "2026-11-01T11:00:00Z")] {
+            let dir = root.join("access").join(app);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("access.2026-11-01.log"),
+                format!(
+                    "{{\"timestamp\":\"{ts}\",\"fields\":{{\"path\":\"/{app}\",\"status\":200}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let mut st = state();
+        st.log_dir = root.clone();
+        let st = Arc::new(st);
+        st.sessions
+            .lock()
+            .unwrap()
+            .insert("t".to_string(), homewaf_acl::now_unix() + 3_600);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Bearer t"),
+        );
+
+        let res = list_logs(
+            State(st.clone()),
+            headers,
+            Query(LogQuery {
+                kind: "access".to_string(),
+                limit: 10,
+                q: None,
+                req: None,
+                app: None,
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        // 前端依赖这几个字段名：lines（原始行）/ file / apps / total
+        assert_eq!(v["total"], 2);
+        assert_eq!(v["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(v["apps"].as_array().unwrap().len(), 2);
+        assert_eq!(v["file"], "2 个应用的最新日志");
+        // 倒序：11:00 的应用排在前面
+        assert!(v["lines"][0]
+            .as_str()
+            .unwrap()
+            .contains("\"timestamp\":\"2026-11-01T11:00:00Z\""));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 事件接口全链路：会话鉴权 → 查库 → 挂在线补充的归属地（缓存播种，不发网络）。
     #[tokio::test]
     async fn events_api_includes_geo() {
@@ -7070,5 +7254,143 @@ mod tests {
         assert_eq!(flat.body.name.as_deref(), Some("a.test"));
         assert_eq!(flat.body.cert_pem.as_deref(), Some("C2"));
         assert_eq!(flat.body.key_pem.as_deref(), Some("K2"));
+    }
+
+    // ============================================================
+    // 封禁：历史 / 次数 / 永久封禁
+    // ============================================================
+
+    /// 造一个带有效会话的状态，走 handler 的真实鉴权路径
+    fn auth_state() -> (Arc<AdminState>, HeaderMap) {
+        let st = Arc::new(state());
+        st.sessions
+            .lock()
+            .unwrap()
+            .insert("t".to_string(), homewaf_acl::now_unix() + 3_600);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Bearer t"),
+        );
+        (st, headers)
+    }
+
+    async fn bans_json(st: &Arc<AdminState>, headers: &HeaderMap) -> serde_json::Value {
+        use axum::body::to_bytes;
+        let res = list_bans(State(st.clone()), headers.clone()).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn create_permanent_ban_shows_in_list_and_survives_unban_as_history() {
+        use axum::body::to_bytes;
+        let (st, headers) = auth_state();
+
+        let res = create_ban(
+            State(st.clone()),
+            headers.clone(),
+            Json(BanCreate {
+                ip: "203.0.113.9".to_string(),
+                duration_secs: None,
+                permanent: true,
+                reason: Some("攻击控制台".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["permanent"], true);
+        assert_eq!(v["offenses"], 1);
+        assert!(v["duration_secs"].is_null(), "永久封禁没有时长");
+
+        let list = bans_json(&st, &headers).await;
+        let row = &list[0];
+        assert_eq!(row["ip"], "203.0.113.9");
+        assert_eq!(row["permanent"], true);
+        assert_eq!(row["active"], true);
+        assert_eq!(row["manual"], true);
+        assert_eq!(row["offenses"], 1);
+        assert!(row["duration_secs"].is_null());
+
+        // 解封后不能再拦，但记录留作历史
+        let res = unban(
+            State(st.clone()),
+            headers.clone(),
+            Path("203.0.113.9".to_string()),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            st.bans.check("203.0.113.9".parse().unwrap(), homewaf_acl::now_unix() as u64)
+                .is_none(),
+            "解封后应立刻放行"
+        );
+
+        let list = bans_json(&st, &headers).await;
+        assert_eq!(list.as_array().unwrap().len(), 1, "历史记录要保留");
+        assert_eq!(list[0]["active"], false);
+        assert_eq!(list[0]["revoked"], true, "标记为已解封");
+        assert_eq!(list[0]["permanent"], true, "原本是永久封禁");
+    }
+
+    #[tokio::test]
+    async fn manual_ban_continues_offense_count() {
+        use axum::body::to_bytes;
+        let (st, headers) = auth_state();
+
+        for expected in [1, 2, 3] {
+            let res = create_ban(
+                State(st.clone()),
+                headers.clone(),
+                Json(BanCreate {
+                    ip: "203.0.113.7".to_string(),
+                    duration_secs: Some(600),
+                    permanent: false,
+                    reason: None,
+                }),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["offenses"], expected, "重犯次数要接着往下数");
+        }
+
+        let list = bans_json(&st, &headers).await;
+        assert_eq!(list.as_array().unwrap().len(), 1, "同一 IP 只应有一行");
+        assert_eq!(list[0]["offenses"], 3);
+        assert_eq!(list[0]["duration_secs"], 600);
+        assert_eq!(list[0]["manual"], true);
+    }
+
+    #[tokio::test]
+    async fn ban_list_marks_expired_records_as_history() {
+        let (st, headers) = auth_state();
+        let now = homewaf_acl::now_unix();
+        // 直接落一条已经过期的记录，模拟「封过但期满了」
+        st.store
+            .upsert_ban(
+                &homewaf_store::BanRecord {
+                    ip: "203.0.113.5".to_string(),
+                    until: now - 10,
+                    offenses: 2,
+                    score: 50,
+                    reason: "sqli".to_string(),
+                    manual: false,
+                    created_at: now - 3_000,
+                },
+                now - 3_000,
+            )
+            .unwrap();
+
+        let list = bans_json(&st, &headers).await;
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["active"], false, "过期记录标为历史");
+        assert_eq!(list[0]["offenses"], 2);
+        assert_eq!(list[0]["manual"], false);
+        assert_eq!(list[0]["duration_secs"], 2_990, "时长 = until - updated_at");
     }
 }

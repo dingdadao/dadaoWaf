@@ -80,6 +80,45 @@ fn main() {
         let _ = engine.inspect(&attack);
     });
 
+    // ---------- 3b. 真实请求：路径 + 查询 + UA + 15 个请求头 ----------
+    let headers: Vec<(String, String)> = [
+        ("content-type", "application/json; charset=utf-8"),
+        ("accept", "text/html,application/xhtml+xml,application/xml;q=0.9"),
+        ("accept-language", "zh-cn,zh;q=0.9,en;q=0.8"),
+        ("accept-encoding", "gzip, deflate, br"),
+        ("connection", "keep-alive"),
+        ("cache-control", "no-cache"),
+        ("referer", "https://nas.home.lan/index"),
+        ("origin", "https://nas.home.lan"),
+        ("sec-fetch-mode", "cors"),
+        ("sec-fetch-site", "same-origin"),
+        ("x-requested-with", "XMLHttpRequest"),
+        ("x-forwarded-for", "10.0.0.29"),
+        ("x-real-ip", "10.0.0.29"),
+        ("dnt", "1"),
+        ("priority", "u=1, i"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+
+    let real = InspectionInput {
+        path: "/api/v1/movies/list".to_string(),
+        query: Some("page=2&size=20&sort=created_at".to_string()),
+        user_agent: Some(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+             (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                .to_string(),
+        ),
+        cookie: Some("session=abc123; theme=dark".to_string()),
+        headers,
+        ..Default::default()
+    };
+
+    bench("完整检测·真实请求(19 目标)", 30_000, || {
+        let _ = engine.inspect(&real);
+    });
+
     // ---------- 4. 归一化本身的开销 ----------
     let encoded = "%2527%2520or%25201%253D1%2520--%2520";
 

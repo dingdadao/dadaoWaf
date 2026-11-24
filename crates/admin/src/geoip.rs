@@ -9,15 +9,21 @@
 //! “未启用地理位置”，不影响其它功能。
 //!
 //! mmdb 只有国家 / 省 / 城市，没有运营商 / ASN，且国内 IPv6 经常缺城市。
-//! 事件与来源 IP 排行这类“单个 IP 详情”场景走 [`GeoIp::lookup_detailed_batch`]，
-//! 会用 ip-api.com 批量接口把运营商 / ASN（机房）和缺失的城市补上。
-//! 在线结果持久化缓存 + 失败熔断，限流（45 次/分）下也只在冷启动产生少量请求。
+//! 事件与来源 IP 排行这类“单个 IP 详情”场景需要运营商 / ASN（机房）和缺失的
+//! 城市，这部分由 ip-api.com 批量接口补充。
+//!
+//! 补充查询**绝不在请求路径上做**：控制台处理器调
+//! [`GeoIp::lookup_cached_batch`] 只读本地缓存（mmdb + 已缓存的在线结果），
+//! 然后把未命中的公网 IP 交给 [`GeoIp::request_enrichment`] 后台线程补全，
+//! 下一次刷新页面即可看到。在线结果持久化缓存 + 失败熔断 + pending 去重，
+//! 限流（45 次/分）下也只在冷启动产生少量请求。
+//! [`GeoIp::lookup_detailed_batch`] 是同步版本，只给离线工具和测试用。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use maxminddb::Reader;
@@ -201,13 +207,18 @@ struct OnlineState {
     path: Option<PathBuf>,
     /// 关闭在线请求（测试 / 离线环境）。缓存仍可读
     disabled: bool,
+    /// 已交给后台补全线程、结果还没回来的 IP。防止翻页时重复入队
+    pending: HashSet<IpAddr>,
 }
 
 /// GeoIP 查询器。由控制台持有，代理不感知。
 pub struct GeoIp {
     inner: RwLock<Inner>,
-    /// 在线补充查询（运营商 / ASN / 城市补全）的缓存与熔断状态
-    online: Mutex<OnlineState>,
+    /// 在线补充查询（运营商 / ASN / 城市补全）的缓存与熔断状态。
+    /// 用 `Arc` 包一层是为了让后台补全线程能持有它
+    online: Arc<Mutex<OnlineState>>,
+    /// 后台补全队列。首次需要补全时才起线程（测试里大多用不到）
+    enrich_tx: OnceLock<mpsc::Sender<Vec<IpAddr>>>,
 }
 
 struct Inner {
@@ -233,7 +244,8 @@ impl GeoIp {
                 error: None,
                 cache: HashMap::new(),
             }),
-            online: Mutex::new(OnlineState::default()),
+            online: Arc::new(Mutex::new(OnlineState::default())),
+            enrich_tx: OnceLock::new(),
         }
     }
 
@@ -345,6 +357,10 @@ impl GeoIp {
 
     /// 批量查询详细归属地：mmdb 基础信息 + 在线补充运营商 / ASN（机房）与缺失的城市。
     ///
+    /// **会同步发网络请求**，只适合离线工具与测试。控制台 HTTP 处理器必须用
+    /// [`Self::lookup_cached_batch`] + [`Self::request_enrichment`]：
+    /// 在请求路径上等 ip-api.com 往返，页面延迟会被网络抖动直接决定。
+    ///
     /// 返回数组与 `ips` 一一对应。内网 / 保留地址返回 `None`。
     /// 在线查询失败时静默降级为 mmdb 结果（或 `None`），不影响页面加载。
     pub fn lookup_detailed_batch(&self, ips: &[IpAddr]) -> Vec<Option<GeoInfo>> {
@@ -368,9 +384,23 @@ impl GeoIp {
             )
         };
         if !need.is_empty() && !cooled && !disabled {
-            self.fetch_and_cache(&need);
+            enrich_now(&self.online, &need);
         }
 
+        self.merge_cached(ips, bases)
+    }
+
+    /// 只读缓存：mmdb + 已缓存的在线补充，**绝不发网络请求**。
+    pub fn lookup_cached_batch(&self, ips: &[IpAddr]) -> Vec<Option<GeoInfo>> {
+        let bases: Vec<Option<GeoInfo>> = ips.iter().map(|ip| self.lookup(*ip)).collect();
+        self.merge_cached(ips, bases)
+    }
+
+    fn merge_cached(
+        &self,
+        ips: &[IpAddr],
+        bases: Vec<Option<GeoInfo>>,
+    ) -> Vec<Option<GeoInfo>> {
         let online = self.online.lock().unwrap_or_else(|e| e.into_inner());
         ips.iter()
             .zip(bases)
@@ -378,41 +408,63 @@ impl GeoIp {
             .collect()
     }
 
-    /// 批量拉取在线归属地并写入缓存。失败进入熔断，只影响在线补充字段。
-    fn fetch_and_cache(&self, ips: &[IpAddr]) {
-        let mut fetched: Vec<(IpAddr, OnlineEntry)> = Vec::new();
-        let mut ok = true;
-        for chunk in ips.chunks(ONLINE_BATCH_CAP) {
-            match fetch_online(chunk) {
-                Ok(mut entries) => fetched.append(&mut entries),
-                Err(e) => {
-                    ok = false;
-                    tracing::warn!(error = %e, "IP 归属地在线查询失败，进入冷却降级");
-                    break;
+    /// 把缺在线信息的公网 IP 交给后台线程补全，**立即返回**。
+    ///
+    /// 下一次刷新页面就能拿到补充结果。熔断中、已关闭、已在队列里的 IP 直接跳过。
+    pub fn request_enrichment(&self, ips: &[IpAddr]) {
+        let mut need: Vec<IpAddr> = Vec::new();
+        {
+            let online = self.online.lock().unwrap_or_else(|e| e.into_inner());
+            if online.disabled
+                || online
+                    .cooldown_until
+                    .is_some_and(|t| std::time::Instant::now() < t)
+            {
+                return;
+            }
+            let mut seen: HashSet<IpAddr> = HashSet::new();
+            for ip in ips {
+                if is_public(*ip)
+                    && !online.map.contains_key(ip)
+                    && !online.pending.contains(ip)
+                    && seen.insert(*ip)
+                {
+                    need.push(*ip);
                 }
             }
         }
-
-        let mut online = self.online.lock().unwrap_or_else(|e| e.into_inner());
-        online.cooldown_until = if ok {
-            None
-        } else {
-            Some(std::time::Instant::now() + ONLINE_COOLDOWN)
-        };
-        if !ok && fetched.is_empty() {
+        if need.is_empty() {
             return;
         }
-        if online.map.len() + fetched.len() >= ONLINE_CACHE_CAP {
-            online.map.clear();
+
+        let tx = self.enrich_tx.get_or_init(|| {
+            let online = self.online.clone();
+            let (tx, rx) = mpsc::channel::<Vec<IpAddr>>();
+            let spawned = std::thread::Builder::new()
+                .name("homewaf-geoip-enrich".to_string())
+                .spawn(move || {
+                    while let Ok(batch) = rx.recv() {
+                        enrich_now(&online, &batch);
+                    }
+                });
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "启动归属地补全线程失败，退回本地缓存");
+            }
+            tx
+        });
+
+        // 记入 pending，避免翻页时同一批 IP 重复入队
+        {
+            let mut online = self.online.lock().unwrap_or_else(|e| e.into_inner());
+            online.pending.extend(need.iter().copied());
         }
-        // 请求过但没返回的 IP 记空条目，避免每次翻页都重查
-        for ip in ips {
-            online.map.entry(*ip).or_default();
+        if tx.send(need.clone()).is_err() {
+            // 线程已退出：撤销 pending，下次请求再试
+            let mut online = self.online.lock().unwrap_or_else(|e| e.into_inner());
+            for ip in &need {
+                online.pending.remove(ip);
+            }
         }
-        for (ip, entry) in fetched {
-            online.map.insert(ip, entry);
-        }
-        save_online_cache(&online);
     }
 
     /// 在统计快照上批量解析 IP 归属地。
@@ -752,6 +804,50 @@ fn country_display_name(code: &str) -> String {
 }
 
 /// 调 ip-api.com 批量接口查一批 IP，返回成功条目。
+/// 同步拉取在线归属地并写回缓存。
+///
+/// 只有后台补全线程和 [`GeoIp::lookup_detailed_batch`]（离线/测试）会用它，
+/// 控制台请求路径一律走 [`GeoIp::request_enrichment`] 异步补全。
+fn enrich_now(online: &Mutex<OnlineState>, ips: &[IpAddr]) {
+    let mut fetched: Vec<(IpAddr, OnlineEntry)> = Vec::new();
+    let mut ok = true;
+    for chunk in ips.chunks(ONLINE_BATCH_CAP) {
+        match fetch_online(chunk) {
+            Ok(mut entries) => fetched.append(&mut entries),
+            Err(e) => {
+                ok = false;
+                tracing::warn!(error = %e, "IP 归属地在线查询失败，进入冷却降级");
+                break;
+            }
+        }
+    }
+
+    let mut state = online.lock().unwrap_or_else(|e| e.into_inner());
+    // 无论成败都移出 pending：失败的 IP 下次请求可以重试（熔断期由 cooldown 挡）
+    for ip in ips {
+        state.pending.remove(ip);
+    }
+    state.cooldown_until = if ok {
+        None
+    } else {
+        Some(std::time::Instant::now() + ONLINE_COOLDOWN)
+    };
+    if !ok && fetched.is_empty() {
+        return;
+    }
+    if state.map.len() + fetched.len() >= ONLINE_CACHE_CAP {
+        state.map.clear();
+    }
+    // 请求过但没返回的 IP 记空条目，避免每次翻页都重查
+    for ip in ips {
+        state.map.entry(*ip).or_default();
+    }
+    for (ip, entry) in fetched {
+        state.map.insert(ip, entry);
+    }
+    save_online_cache(&state);
+}
+
 fn fetch_online(ips: &[IpAddr]) -> Result<Vec<(IpAddr, OnlineEntry)>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(ONLINE_TIMEOUT))
@@ -1105,6 +1201,33 @@ mod tests {
         assert!(got[1].is_none(), "内网地址不查询");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_batch_never_calls_network() {
+        let g = GeoIp::new();
+        // 默认在线补充是开启的：纯缓存查询也必须一个包都不发
+        let public: IpAddr = "1.1.1.1".parse().unwrap();
+        let got = g.lookup_cached_batch(&[public, "192.168.1.5".parse().unwrap()]);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(Option::is_none));
+        assert_eq!(g.status().online_cached, 0, "纯缓存查询不应写入在线缓存");
+
+        // 幂等：再查一次仍然不落缓存，说明确实没走网络
+        let _ = g.lookup_cached_batch(&[public]);
+        assert_eq!(g.status().online_cached, 0);
+    }
+
+    #[test]
+    fn request_enrichment_skips_when_disabled() {
+        let g = GeoIp::new();
+        g.set_online_enabled(false);
+        g.request_enrichment(&["1.1.1.1".parse().unwrap(), "192.168.1.5".parse().unwrap()]);
+        {
+            let online = g.online.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(online.pending.is_empty(), "关闭在线补充时不应入队");
+        }
+        assert_eq!(g.status().online_cached, 0);
     }
 
     #[test]

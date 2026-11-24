@@ -10,6 +10,7 @@
 //!
 //! 所有计数都带过期清理：单机长期运行时，攻击者换 IP 就能把 HashMap 撑爆。
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
@@ -124,7 +125,14 @@ impl<K: Eq + Hash + Clone> Sharded<K> {
     }
 
     /// 估算 + 计数。返回 `Some(observed)` 表示超限。
-    fn hit(&self, key: &K, limit: u32, now_ms: u64) -> Option<u32> {
+    ///
+    /// 键用借用形式接收：`Sharded<String>` 可以直接传 `&str`，
+    /// 命中已有键时不再 clone（否则每请求两次字符串分配）。
+    fn hit<Q>(&self, key: &Q, limit: u32, now_ms: u64) -> Option<u32>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
         if limit == 0 {
             return None;
         }
@@ -146,9 +154,12 @@ impl<K: Eq + Hash + Clone> Sharded<K> {
             }
         }
 
-        let window = map
-            .entry(key.clone())
-            .or_insert_with(|| Window::new(now_ms));
+        let window = match map.get_mut(key) {
+            Some(w) => w,
+            None => map
+                .entry(key.to_owned())
+                .or_insert_with(|| Window::new(now_ms)),
+        };
         let observed = window.estimate(now_ms);
         if observed >= limit {
             // 被拒绝的请求不计数：否则一次突刺会让用户在整个窗口内持续被拒。
@@ -369,7 +380,7 @@ impl RateLimiter {
         }
 
         if let Some(key) = url_key {
-            if let Some(observed) = self.urls.hit(&key.to_string(), params.per_url_qps, now_ms) {
+            if let Some(observed) = self.urls.hit(key, params.per_url_qps, now_ms) {
                 return Some(LimitHit {
                     scope: Scope::Url,
                     limit: params.per_url_qps,

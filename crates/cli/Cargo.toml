@@ -24,3 +24,5 @@ serde_yaml.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender = "0.2"
+# 请求热路径每请求上百次小分配，glibc malloc 的锁与碎片会吃掉可观吞吐
+mimalloc = "0.1"

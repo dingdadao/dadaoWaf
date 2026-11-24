@@ -193,20 +193,26 @@ impl TrafficMetrics {
             Err(poisoned) => poisoned.into_inner(),
         };
         let minute = sample.ts - sample.ts.rem_euclid(60);
-        inner.prune(minute);
 
         if inner.buckets.back().map(|b| b.minute) != Some(minute) {
+            // 保留期清理只在跨分钟时做一次：它是按分钟桶裁的，
+            // 每个请求都跑一遍没有意义，还会把临界区拉长
+            inner.prune(minute);
             inner.buckets.push_back(Bucket {
                 minute,
                 apps: HashMap::new(),
             });
         }
         let bucket = inner.buckets.back_mut().expect("刚插入的分钟桶");
-        bucket
-            .apps
-            .entry(sample.app.to_string())
-            .or_default()
-            .record(&sample, ip_hash, visitor);
+        // 应用已存在时走 get_mut，避免每请求为 key 分配一个 String
+        match bucket.apps.get_mut(sample.app) {
+            Some(app) => app.record(&sample, ip_hash, visitor),
+            None => bucket
+                .apps
+                .entry(sample.app.to_string())
+                .or_default()
+                .record(&sample, ip_hash, visitor),
+        }
 
         let sec = sample.ts - sample.ts.rem_euclid(1);
         match inner.seconds.back_mut() {

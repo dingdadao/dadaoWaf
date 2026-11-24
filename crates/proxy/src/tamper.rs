@@ -153,12 +153,62 @@ fn under_roots(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| path.starts_with(r))
 }
 
-/// 校验一个静态文件是否被篡改。`data` 是即将返回的完整内容。
+/// 文件摘要缓存：`(mtime_ns, 大小)` 未变就复用上次的 SHA-256。
+///
+/// 静态站点每个请求都要整文件摘要（1MB 的 JS 就是每请求一次全量哈希），
+/// 而文件在两次请求之间几乎总是没变。用 mtime + size 做键：
+/// 任何写入都会改变其中之一，命中即可安全跳过哈希。
+/// 缓存条目：(mtime_ns, 大小, SHA-256)
+type DigestEntry = (u128, u64, [u8; 32]);
+static DIGEST_CACHE: OnceLock<Mutex<HashMap<PathBuf, DigestEntry>>> = OnceLock::new();
+/// 缓存条目上限。静态站点的文件数有限，超出说明目录异常大，直接清空重建
+const DIGEST_CACHE_MAX: usize = 4096;
+
+/// 取文件摘要，命中缓存时跳过哈希。
+///
+/// 调用方必须保证 `data` 就是刚从 `real` 读出的内容——缓存用磁盘的
+/// mtime + size 判断"文件没变"，不看传入的字节。
+pub fn file_digest(real: &Path, data: &[u8]) -> [u8; 32] {
+    let mtime = std::fs::metadata(real)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    // 拿不到 mtime 时不做缓存：只按大小命中会放过"同尺寸改写"
+    let Some(mtime) = mtime else {
+        return sha256(data);
+    };
+    let size = data.len() as u64;
+    let cache = DIGEST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    if let Ok(g) = cache.lock() {
+        if let Some((m, s, digest)) = g.get(real) {
+            if *m == mtime && *s == size {
+                return *digest;
+            }
+        }
+    }
+
+    let digest = sha256(data);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= DIGEST_CACHE_MAX && !g.contains_key(real) {
+            g.clear();
+        }
+        g.insert(real.to_path_buf(), (mtime, size, digest));
+    }
+    digest
+}
+
+/// 校验一个静态文件是否被篡改。
+///
+/// `digest` / `size` 是即将返回内容的指纹，由 [`file_digest`] 算好传入
+/// （由调用方负责缓存，避免这里重复哈希）。
 pub fn check_file(
     app: &Application,
     baseline: Option<&TamperBaseline>,
     real: &Path,
-    data: &[u8],
+    digest: &[u8; 32],
+    size: u64,
 ) -> FileState {
     if !app.tamper.enabled {
         return FileState::NotCovered;
@@ -174,9 +224,8 @@ pub fn check_file(
     if !under_roots(real, &roots) {
         return FileState::NotCovered;
     }
-    let digest = sha256(data);
     match baseline.files.get(real) {
-        Some(fp) if fp.size == data.len() as u64 && fp.digest == digest => FileState::Clean,
+        Some(fp) if fp.size == size && fp.digest == *digest => FileState::Clean,
         Some(_) => FileState::Modified,
         None => FileState::Added,
     }
@@ -416,12 +465,12 @@ mod tests {
         let baseline = TamperBaseline::from_rows(&rows);
         let real = std::fs::canonicalize(&a).unwrap();
         assert_eq!(
-            check_file(&app, Some(&baseline), &real, b"one"),
+            check_file(&app, Some(&baseline), &real, &sha256(b"one"), 3),
             FileState::Clean
         );
 
         assert_eq!(
-            check_file(&app, Some(&baseline), &real, b"two"),
+            check_file(&app, Some(&baseline), &real, &sha256(b"two"), 3),
             FileState::Modified
         );
 
@@ -429,7 +478,7 @@ mod tests {
         std::fs::write(&b, b"new").unwrap();
         let real_b = std::fs::canonicalize(&b).unwrap();
         assert_eq!(
-            check_file(&app, Some(&baseline), &real_b, b"new"),
+            check_file(&app, Some(&baseline), &real_b, &sha256(b"new"), 3),
             FileState::Added
         );
 
@@ -451,13 +500,36 @@ mod tests {
     }
 
     #[test]
+    fn digest_cache_reuses_and_invalidates_on_change() {
+        let dir = std::env::temp_dir().join(format!("hw-tamper-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("c.txt");
+        std::fs::write(&f, b"one").unwrap();
+        let real = std::fs::canonicalize(&f).unwrap();
+
+        let d1 = file_digest(&real, b"one");
+        assert_eq!(d1, sha256(b"one"));
+        // 二次命中缓存，结果一致
+        assert_eq!(file_digest(&real, b"one"), d1);
+
+        // 磁盘内容变了（size 也变），必须重算而不是命中旧摘要
+        std::fs::write(&f, b"two-longer").unwrap();
+        let d2 = file_digest(&real, b"two-longer");
+        assert_eq!(d2, sha256(b"two-longer"));
+        assert_ne!(d1, d2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn disabled_app_is_not_checked() {
         let mut a = app("/tmp");
         a.tamper.enabled = false;
         let baseline =
             TamperBaseline::from_rows(&[("/tmp/x".to_string(), 1, digest_hex(&sha256(b"x")))]);
         assert_eq!(
-            check_file(&a, Some(&baseline), Path::new("/tmp/x"), b"y"),
+            check_file(&a, Some(&baseline), Path::new("/tmp/x"), &sha256(b"y"), 1),
             FileState::NotCovered
         );
     }
