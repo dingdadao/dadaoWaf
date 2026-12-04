@@ -13,6 +13,11 @@ use homewaf_config::{ConfigError, Severity};
 
 mod logging;
 
+/// 全局分配器。请求路径上全是短生命周期的小对象（header 快照、归一化中间串），
+/// mimalloc 的分片空闲表比 glibc malloc 少一把全局锁，实测吞吐提升两位数百分比。
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "homewaf",
@@ -405,6 +410,55 @@ fn cmd_serve(
     // 必须 hold 住 guard：drop 会 flush 剩余日志，提前丢会丢数据
     let _log_guards = logging::init(&logging_cfg);
 
+    // 日志限速：正常请求被打时不再逐条落盘（详见 proxy::access_log）。
+    // 默认平淡 200 条/秒、异常 2000 条/秒、反代 1000 条/秒、安全 500 条/秒；
+    // 排障想要完整日志时设 HOMEWAF_ACCESS_LOG=all。
+    {
+        let unlimited = std::env::var("HOMEWAF_ACCESS_LOG")
+            .map(|v| v.eq_ignore_ascii_case("all"))
+            .unwrap_or(false);
+        let read = |key: &str, default: u32| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(default)
+        };
+        let (boring, error, upstream, security, error_global) = if unlimited {
+            (0, 0, 0, 0, 0)
+        } else {
+            (
+                read(
+                    "HOMEWAF_ACCESS_MAX_RPS",
+                    homewaf_proxy::access_log::DEFAULT_MAX_RPS,
+                ),
+                read(
+                    "HOMEWAF_ACCESS_MAX_ERROR_RPS",
+                    homewaf_proxy::access_log::DEFAULT_MAX_ERROR_RPS,
+                ),
+                read(
+                    "HOMEWAF_UPSTREAM_MAX_RPS",
+                    homewaf_proxy::access_log::DEFAULT_MAX_UPSTREAM_RPS,
+                ),
+                read(
+                    "HOMEWAF_SECURITY_MAX_RPS",
+                    homewaf_proxy::access_log::DEFAULT_MAX_SECURITY_RPS,
+                ),
+                read(
+                    "HOMEWAF_ERROR_MAX_RPS",
+                    homewaf_proxy::access_log::DEFAULT_MAX_ERROR_RPS_GLOBAL,
+                ),
+            )
+        };
+        homewaf_proxy::access_log::configure(
+            boring,
+            error,
+            upstream,
+            security,
+            error_global,
+            true,
+        );
+    }
+
     // 数据库是唯一配置来源。引导参数只有 DB 路径与监听地址
     let storage = homewaf_config::StorageConfig {
         path: db.to_string(),
@@ -415,6 +469,12 @@ fn cmd_serve(
         eprintln!("无法打开数据库：{db}");
         return Ok(ExitCode::FAILURE);
     };
+
+    // 拦截/封禁/限流事件改走后台批量落库：拦截路径是攻击洪峰时最热的路径，
+    // 逐条同步 INSERT 会阻塞请求线程（详见 store::enable_background_writer）
+    if let Err(e) = store.enable_background_writer() {
+        tracing::warn!(error = %e, "后台写盘启用失败，回退同步写库");
+    }
 
     // 启动即迁移历史 IP 规则：迁移只在管理端重载时跑的话，
     // 升级后不点任何页面就一直看不到旧规则，等于静默丢配置。
@@ -452,6 +512,8 @@ fn cmd_serve(
     };
     let tls = state.tls.clone();
     let upstream_read_timeout = state.server.upstream_read_timeout.0;
+    // state 马上要被 shared() 移走，workers 先取出来
+    let workers = state.server.workers;
 
     tracing::info!(
         apps = state.router.len(),
@@ -510,6 +572,8 @@ fn cmd_serve(
     }
 
     let settings = homewaf_proxy::ProxySettings {
+        // 0 = 按 CPU 核数自动（控制台「系统信息」同样把 0 显示为「自动」）
+        workers,
         listen,
         tls_listen,
         tls,

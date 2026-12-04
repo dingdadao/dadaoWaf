@@ -221,6 +221,23 @@ impl Write for SplitWriter {
     }
 }
 
+/// 控制台（stdout）默认过滤串的固定后缀。
+///
+/// 为什么要关掉这几个 target：systemd 下 stdout 就是 journald，同一行日志会被
+/// 写两遍（文件一遍、journal 一遍）。access/upstream/security 三类已经按
+/// 「类型/应用」完整落盘，再全量灌进 journald 只是白白加倍 IO——2026-11-01 的
+/// 压测就是这么把整台机器顶死的：610 QPS 时每条请求平均产出 3 行日志，
+/// 换算到 1.5 万 QPS 就是每秒四万多条 syslog 消息。
+///
+/// `pingora_proxy` 单独关的原因：它的 `Fail to proxy: Downstream WriteError`
+/// 是**每个客户端提前断开都打一条 ERROR**（浏览器取消、扫描器半开连接都算），
+/// 实测一次 6 秒压测就刷出 3571 条，且不受我们的限速控制。真要看这些错误，
+/// `data/logs/error/` 里有全量。
+///
+/// 其余模块的 INFO 仍然输出——"已从数据库恢复封禁记录"这类运维信息不该丢。
+const CONSOLE_OFF_TARGETS: &str =
+    "homewaf.access=off,homewaf.upstream=off,homewaf.security=off,pingora_proxy=off";
+
 /// 初始化日志。
 pub fn init(config: &LoggingConfig) -> Option<LogGuards> {
     let level = match config.level {
@@ -231,13 +248,18 @@ pub fn init(config: &LoggingConfig) -> Option<LogGuards> {
         homewaf_config::LogLevel::Error => LevelFilter::ERROR,
     };
 
-    // 控制台始终输出，方便前台调试；环境变量可覆盖级别
+    // 控制台始终输出，方便前台调试。优先级：RUST_LOG > HOMEWAF_CONSOLE_FILTER
+    // > 内置默认。排障想看全量：RUST_LOG=info（或 HOMEWAF_CONSOLE_FILTER=info）。
+    let default_filter = format!("{level},{CONSOLE_OFF_TARGETS}");
+    let console_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .or_else(|_| {
+            std::env::var("HOMEWAF_CONSOLE_FILTER")
+                .map(|v| tracing_subscriber::EnvFilter::new(v.trim()))
+        })
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
     let console = tracing_subscriber::fmt::layer()
         .with_target(false)
-        .with_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level.to_string())),
-        );
+        .with_filter(console_filter);
 
     let dir = config.dir.trim();
     if dir.is_empty() {
@@ -261,17 +283,101 @@ pub fn init(config: &LoggingConfig) -> Option<LogGuards> {
         .with(split_layer(root, "access", "homewaf.access"))
         .with(split_layer(root, "upstream", "homewaf.upstream"))
         .with(split_layer(root, "security", "homewaf.security"))
-        // error 目录收所有 WARN 及以上，不看 target
+        // error 目录收所有 WARN 及以上，不看 target。
+        // 这道闸主要是挡 pingora 的 `Fail to proxy: Downstream WriteError`——
+        // 每个客户端提前断开都打一条，攻击时能到每秒几千条。
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(error_w)
                 .with_ansi(false)
                 .json()
-                .with_filter(LevelFilter::WARN),
+                .with_filter(LevelFilter::WARN)
+                .with_filter(filter_fn(|_| {
+                    homewaf_proxy::access_log::allow_error()
+                })),
         )
         .init();
 
+    spawn_janitor(root.to_path_buf(), config.retention_days);
+
     Some(LogGuards(vec![g4]))
+}
+
+/// 定期删除超过 `retention_days` 的日志文件。
+///
+/// 在这之前 `logging.retention_days` 只是个摆设——没有任何代码读它，
+/// access/upstream 目录会一直膨胀，迟早把磁盘写满（2026-11-02 已经是 607MB，
+/// 被刷一次能再涨几个 G）。启动时先扫一遍，之后每 6 小时一次。
+fn spawn_janitor(root: PathBuf, retention_days: u32) {
+    let keep = retention_days.max(1) as i64;
+    let spawned = std::thread::Builder::new()
+        .name("homewaf-log-janitor".to_string())
+        .spawn(move || loop {
+            let today = homewaf_acl::now_unix() / 86_400;
+            let removed = prune_dir(&root, today - keep);
+            if removed > 0 {
+                tracing::info!(
+                    removed,
+                    keep_days = keep,
+                    dir = %root.display(),
+                    "清理过期日志文件"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_secs(6 * 3_600));
+        });
+    if spawned.is_err() {
+        eprintln!("启动日志清理线程失败，旧日志将不会自动清理");
+    }
+}
+
+/// 递归删除目录下日期早于 `cutoff_day`（1970-01-01 起的天数）的 `.log` 文件。
+fn prune_dir(dir: &Path, cutoff_day: i64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            removed += prune_dir(&path, cutoff_day);
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(day) = file_day(name) else {
+            continue;
+        };
+        if day < cutoff_day && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 从 `access.2026-11-02.log` 这样的文件名里取出日期天数。
+fn file_day(name: &str) -> Option<i64> {
+    let stem = name.strip_suffix(".log")?;
+    let date = stem.rsplit('.').next()?;
+    let mut parts = date.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+/// 公历日期 → 1970-01-01 起的天数（Howard Hinnant 的算法，无时区、无闰年表）。
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// 按 target 过滤后写入「类型/应用」目录。
@@ -279,13 +385,29 @@ fn split_layer<S>(root: &Path, kind: &'static str, target: &'static str) -> impl
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
+    // 反代与安全日志在**事件构造时**先过闸，丢掉的连 JSON 都不拼。
+    // 访问日志的闸在 server.rs 更早的地方判（那时连字段都还没取），这里不重复限速。
+    //
+    // 这两类必须有闸：被刷站时 ACL 拒绝、BOT 命中会以攻击速率产生日志，
+    // 反代日志则按请求数线性增长。2026-11-02 实测 620 QPS 就产出 6616 条
+    // upstream 日志，换成 1.5 万 QPS 就是每秒上万行写盘。
+    let budget: fn() -> bool = match kind {
+        "upstream" => homewaf_proxy::access_log::allow_upstream,
+        "security" => homewaf_proxy::access_log::allow_security,
+        _ => always_log,
+    };
+
     tracing_subscriber::fmt::layer()
         .with_writer(SplitMakeWriter {
             writers: Arc::new(AppWriters::new(root, kind)),
         })
         .with_ansi(false)
         .json()
-        .with_filter(filter_fn(move |meta| meta.target() == target))
+        .with_filter(filter_fn(move |meta| meta.target() == target && budget()))
+}
+
+fn always_log() -> bool {
+    true
 }
 
 /// 建一个「按天滚动 + 异步写入」的 writer。`sub` 为应用子目录，空串表示直接用类型目录。
@@ -348,5 +470,49 @@ mod tests {
 
         let none = br#"{"fields":{"path":"/"}}"#;
         assert_eq!(app_of_line(none), None);
+    }
+
+    #[test]
+    fn file_day_parses_rolling_names() {
+        // 2026-11-02 是第 20759 天
+        assert_eq!(file_day("access.2026-11-02.log"), Some(20_759));
+        assert_eq!(file_day("error.1970-01-01.log"), Some(0));
+        // 不是日期的不动
+        assert_eq!(file_day("access.log"), None);
+        assert_eq!(file_day("notes.txt"), None);
+        assert_eq!(file_day("access.2026-13-01.log"), None);
+        assert_eq!(file_day("access.2026-11-02-03.log"), None);
+    }
+
+    #[test]
+    fn days_from_civil_matches_known_dates() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(days_from_civil(2024, 2, 29), 19_782);
+        // 闰年 2 月 29 与 3 月 1 必须相邻
+        assert_eq!(
+            days_from_civil(2024, 3, 1) - days_from_civil(2024, 2, 29),
+            1
+        );
+    }
+
+    #[test]
+    fn prune_removes_only_expired_logs() {
+        let root = std::env::temp_dir().join(format!("hw-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("access").join("nas");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("access.2026-11-01.log"), b"old").unwrap();
+        std::fs::write(app.join("access.2026-11-02.log"), b"new").unwrap();
+        std::fs::write(app.join("keep.txt"), b"not a log").unwrap();
+
+        // 保留日 = 2026-11-02，只该删前一天的
+        let removed = prune_dir(&root, file_day("x.2026-11-02.log").unwrap());
+        assert_eq!(removed, 1);
+        assert!(app.join("access.2026-11-02.log").exists());
+        assert!(app.join("keep.txt").exists(), "非日志文件不碰");
+        assert!(!app.join("access.2026-11-01.log").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

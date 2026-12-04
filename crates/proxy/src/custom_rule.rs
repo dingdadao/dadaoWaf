@@ -20,10 +20,39 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use homewaf_config::{CustomRule, MatchMode, RuleActionKind, RuleCondition};
 use ipnet::IpNet;
 use regex::Regex;
+
+/// 编译后的正则缓存：pattern → `Regex`（编译失败的缓存 `None`，避免反复重试）。
+///
+/// 正则编译是 10–100µs 级的操作，而规则模式是配置里固定的字符串；
+/// 求值路径上每请求 `Regex::new` 会把几十条规则变成毫秒级开销。
+/// 缓存放进程级而不是规则结构里：`CustomRule` 是 serde 序列化进数据库的配置类型，
+/// 加运行期字段会污染存量数据。
+static REGEX_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Regex>>>>> = OnceLock::new();
+/// 缓存条目上限。规则模式数量天然很小，超出只可能是配置被反复改动
+const REGEX_CACHE_MAX: usize = 1024;
+
+fn cached_regex(pattern: &str) -> Option<Arc<Regex>> {
+    let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .ok()
+        .and_then(|g| g.get(pattern).cloned())
+    {
+        return hit;
+    }
+    let compiled = Regex::new(pattern).ok().map(Arc::new);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() < REGEX_CACHE_MAX && !g.contains_key(pattern) {
+            g.insert(pattern.to_string(), compiled.clone());
+        }
+    }
+    compiled
+}
 
 /// 求值所需的请求信息。
 pub struct RuleRequest<'a> {
@@ -184,11 +213,10 @@ fn condition_matches(cond: &RuleCondition, req: &RuleRequest<'_>) -> bool {
             cond.v.iter().any(|v| actual.starts_with(v.as_str()))
         }
         "suffix" | "end_with" | "ends_with" => cond.v.iter().any(|v| actual.ends_with(v.as_str())),
-        "regex" | "match" | "re" => cond.v.iter().any(|v| {
-            Regex::new(v)
-                .map(|re| re.is_match(&actual))
-                .unwrap_or(false)
-        }),
+        "regex" | "match" | "re" => cond
+            .v
+            .iter()
+            .any(|v| cached_regex(v).is_some_and(|re| re.is_match(&actual))),
         _ => false,
     }
 }
@@ -486,6 +514,25 @@ mod tests {
             evaluate(&[deny, allow], &r, NOW),
             Some(CustomDecision::Allow(_))
         ));
+    }
+
+    #[test]
+    fn regex_condition_matches_via_cache() {
+        let headers = http::HeaderMap::new();
+        let groups = HashMap::new();
+        let r = req(&headers, &groups);
+
+        let rules = vec![rule(1, vec![vec![cond("path", "regex", &["^/admin/.*in$"])]])];
+        assert!(matches!(
+            evaluate(&rules, &r, NOW),
+            Some(CustomDecision::Deny(_))
+        ));
+        // 二次求值走缓存，结果必须一致
+        assert!(evaluate(&rules, &r, NOW).is_some());
+
+        // 非法正则不命中，也不能 panic
+        let bad = vec![rule(1, vec![vec![cond("path", "regex", &["("])]])];
+        assert!(evaluate(&bad, &r, NOW).is_none());
     }
 
     #[test]

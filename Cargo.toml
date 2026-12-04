@@ -32,7 +32,8 @@ ipnet = { version = "2", features = ["serde"] }
 tokio = "=1.53.0"
 
 [profile.release]
-lto = "thin"
+# fat：热路径跨 crate 内联（检测引擎在 detect crate、调用在 proxy）
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"

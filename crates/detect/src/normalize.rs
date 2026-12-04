@@ -7,6 +7,11 @@
 //! - **多轮解码**：攻击者常做双重编码，`%2527` 要解两次才是 `'`
 //! - **有界**：解码轮数有上限，防止 `%2525...` 无限展开
 //! - **保留原文**：日志里同时记录原始与规范化结果，便于溯源
+//!
+//! 性能上分两条路：检测热路径用 [`normalize_canonical`]（零拷贝快路径 +
+//! 按需执行各阶段），需要原文/中间结果的场景用 [`normalize`]。
+
+use std::borrow::Cow;
 
 /// 归一化结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,21 +35,137 @@ impl Normalized {
 pub const MAX_DECODE_ROUNDS: usize = 3;
 
 /// 完整归一化。
+///
+/// 保留 `raw` / `decoded` 供日志与溯源使用；检测热路径应该用
+/// [`normalize_canonical`]——它不做任何多余分配。
 pub fn normalize(input: &str) -> Normalized {
     let decoded = decode_url_multi(input, MAX_DECODE_ROUNDS);
-
-    let mut canonical = decoded.clone();
-    canonical = decode_html_entities(&canonical);
-    canonical = fold_unicode(&canonical);
-    canonical = strip_sql_comments(&canonical);
-    canonical = collapse_whitespace(&canonical);
-    canonical = canonical.to_lowercase();
+    let canonical = canonicalize(decoded.as_str()).into_owned();
 
     Normalized {
         raw: input.to_string(),
         decoded,
         canonical,
     }
+}
+
+/// 只算 canonical 的归一化，供检测热路径使用。
+///
+/// 与 [`normalize`] 的 `canonical` 逐字节一致，区别只在成本：
+/// - 已经处于规范化形态的输入（绝大多数正常请求）直接借用原文，**零分配**
+/// - 其余输入按阶段判断"有没有可能生效"，跳过整趟无用处理
+pub fn normalize_canonical(input: &str) -> Cow<'_, str> {
+    if is_canonical(input) {
+        return Cow::Borrowed(input);
+    }
+    canonicalize(input)
+}
+
+/// 条件执行归一化各阶段，返回 canonical。
+fn canonicalize(input: &str) -> Cow<'_, str> {
+    // 1. URL 解码（多轮）。没有 % 与 + 时这趟不可能改变内容
+    let mut current = if input.bytes().any(|b| b == b'%' || b == b'+') {
+        Cow::Owned(decode_url_multi(input, MAX_DECODE_ROUNDS))
+    } else {
+        Cow::Borrowed(input)
+    };
+    // 2. HTML 实体：没有 & 就没有实体
+    if current.contains('&') {
+        current = Cow::Owned(decode_html_entities(current.as_ref()));
+    }
+    // 3. Unicode 折叠：纯 ASCII 无需折叠
+    if !current.is_ascii() {
+        current = Cow::Owned(fold_unicode(current.as_ref()));
+    }
+    // 4. SQL 注释：只有可能构成注释标记时才需要整趟扫描
+    if has_comment_marker(current.as_ref()) {
+        current = Cow::Owned(strip_sql_comments(current.as_ref()));
+    }
+    // 5. 空白折叠 + trim
+    if needs_collapse(current.as_ref()) {
+        current = Cow::Owned(collapse_whitespace(current.as_ref()));
+    }
+    // 6. 小写：没有大写字母就不动
+    if current.bytes().any(|b| b.is_ascii_uppercase()) {
+        current = Cow::Owned(current.to_lowercase());
+    }
+    current
+}
+
+/// 判断输入是否已经处于规范化后的形态，是则整条管线都可以跳过。
+///
+/// 只看字节、单趟、绝大多数输入在前几个字符就能排除。
+fn is_canonical(input: &str) -> bool {
+    let b = input.as_bytes();
+    let Some(&first) = b.first() else {
+        return true;
+    };
+    // 首尾空白会被 collapse_whitespace 的 trim 掉
+    if first.is_ascii_whitespace() || b[b.len() - 1].is_ascii_whitespace() {
+        return false;
+    }
+
+    let mut prev_space = false;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        // 非 ASCII 可能要折叠；大写需要小写化
+        if !c.is_ascii() || c.is_ascii_uppercase() {
+            return false;
+        }
+        match c {
+            // URL 解码 / # 行注释 的触发字符
+            b'%' | b'+' | b'#' => return false,
+            // & 只有像 HTML 实体（后面 10 字符内有分号）才需要解码；
+            // 查询串里的普通分隔符不必为它跑整趟
+            b'&' => {
+                let end = b.len().min(i + 10);
+                if b[i + 1..end].contains(&b';') {
+                    return false;
+                }
+            }
+            b' ' => {
+                if prev_space {
+                    return false;
+                }
+                prev_space = true;
+            }
+            // 非空格空白会被折叠成空格
+            b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => return false,
+            b'/' if b.get(i + 1) == Some(&b'*') => return false,
+            b'-' if b.get(i + 1) == Some(&b'-') => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// 是否存在可能构成 SQL 注释的标记。
+fn has_comment_marker(s: &str) -> bool {
+    s.contains('#') || s.contains("/*") || s.contains("--")
+}
+
+/// 空白是否需要折叠：首尾空白、连续空格、或非空格空白（制表/换行/全角空格等）。
+fn needs_collapse(s: &str) -> bool {
+    let mut prev_space = false;
+    let mut first = true;
+    let mut trailing = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            // 开头就是空白 / 连续空白 / 不是普通空格 —— 都需要重写
+            if first || prev_space || c != ' ' {
+                return true;
+            }
+            prev_space = true;
+            trailing = true;
+        } else {
+            prev_space = false;
+            trailing = false;
+        }
+        first = false;
+    }
+    trailing
 }
 
 /// 多轮 URL 解码，直到结果不再变化或达到轮数上限。
@@ -439,6 +560,88 @@ mod tests {
     fn empty_input_is_safe() {
         let n = normalize("");
         assert_eq!(n.canonical, "");
+    }
+
+    // ============================================================
+    // 两条管线一致性（快路径不能悄悄改变语义）
+    // ============================================================
+
+    #[test]
+    fn canonical_matches_full_normalize_on_corpus() {
+        let cases = [
+            "",
+            "plain",
+            "text/html,application/xhtml+xml",
+            "/api/v1/movies/list",
+            "page=1&size=20&sort=name",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+            "%2527%2520or%25201%253D1",
+            "&#39; or &#x27;1&#x27;=&#x27;1",
+            "ＵＮＩＯＮ　ＳＥＬＥＣＴ",
+            "union/**/select",
+            "1' -- comment\nrest",
+            "1' # comment",
+            "a   \t  b",
+            "  padded  ",
+            "a & b and c; d",
+            "a /* b",
+            "un/ion",
+            "a-b-c",
+            "a/b/c",
+            "%26%23x27%3B",
+            "SELECT * FROM users WHERE id = 1",
+            "..%2f..%2fetc%2fpasswd",
+            "＇",
+            "a\u{3000}b",
+            "x=1;y=2",
+            "\u{FF05}\u{FF12}\u{FF17}",
+            "Content-Type: Application/JSON",
+        ];
+        for s in cases {
+            assert_eq!(
+                normalize_canonical(s).as_ref(),
+                normalize(s).canonical,
+                "两条管线结果不一致: {:?}",
+                s
+            );
+        }
+    }
+
+    #[test]
+    fn fast_path_borrows_for_plain_values() {
+        // 已经规范化的输入应当零分配地借用原文
+        for s in ["plain", "/api/v1/users", "text/html", "page=1&size=20"] {
+            assert!(
+                matches!(normalize_canonical(s), Cow::Borrowed(_)),
+                "应当走零拷贝快路径: {s}"
+            );
+        }
+        // 需要变换的输入必须走自己算的路
+        for s in ["SELECT", "%27", "a  b", " pad", "union/**/select"] {
+            assert!(matches!(normalize_canonical(s), Cow::Owned(_)), "{s}");
+        }
+    }
+
+    #[test]
+    fn fast_path_matches_on_random_input() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..3_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let len = (seed % 120) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|i| ((seed >> ((i % 8) * 8)) & 0xFF) as u8)
+                .collect();
+            if let Ok(s) = String::from_utf8(bytes) {
+                assert_eq!(
+                    normalize_canonical(&s).as_ref(),
+                    normalize(&s).canonical,
+                    "随机输入结果不一致: {:?}",
+                    s
+                );
+            }
+        }
     }
 
     // ============================================================

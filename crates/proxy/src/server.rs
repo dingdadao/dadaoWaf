@@ -1,8 +1,9 @@
 //! Pingora 集成。
 
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Component, Path};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -133,10 +134,25 @@ pub struct RequestCtx {
     pub user_agent: String,
     /// 该连接的 JA4 TLS 指纹。仅 HTTPS 终结连接有值
     pub ja4: Option<String>,
-    /// 原始请求头快照（`name: value` 逐行），写入事件详情
-    pub headers: String,
+    /// 原始请求头。只在写安全事件时才拍成快照（`name: value` 逐行）。
+    ///
+    /// 存 `HeaderMap` 而不是渲染好的字符串：`HeaderMap::clone` 只复制桶数组
+    /// 并对 `Bytes` 增值，几乎没有字节拷贝；而逐头渲染成 String 要给每个头
+    /// 分配并做字符截断，绝大多数请求根本不会产生事件，不值得全量付这笔钱。
+    pub headers: Option<http::HeaderMap>,
     /// 命中的检测规则名称（逗号分隔），供事件展示
     pub matched_rule_names: String,
+}
+
+impl RequestCtx {
+    /// 请求头渲染成 `name: value` 逐行快照。只在写事件时调用，
+    /// 正常请求不付这笔渲染成本。
+    fn header_snapshot(&self) -> String {
+        self.headers
+            .as_ref()
+            .map(flatten_headers)
+            .unwrap_or_default()
+    }
 }
 
 /// 代理主体。
@@ -445,7 +461,7 @@ impl WafProxy {
         .with_user_agent(ctx.user_agent.clone())
         .with_rule_names(ctx.matched_rule_names.clone())
         .with_risk_tags(risk_tags.to_string())
-        .with_headers(ctx.headers.clone());
+        .with_headers(ctx.header_snapshot());
         self.emit_event(event);
     }
 
@@ -477,8 +493,40 @@ impl WafProxy {
         .with_request(ctx.request_id.clone(), ctx.method.clone())
         .with_query(ctx.query.clone().unwrap_or_default())
         .with_user_agent(ctx.user_agent.clone())
-        .with_headers(ctx.headers.clone());
+        .with_headers(ctx.header_snapshot());
         self.emit_event(event);
+    }
+
+    /// 把一次封禁落库，重启后不丢。
+    ///
+    /// 单独抽出来是因为封禁的触发点只会越来越多（检测规则、限流、自定义规则），
+    /// 每处各抄一遍 `upsert_ban` 必然漏掉一处，症状就是「明明封了，重启就放出来」。
+    /// 同时保证 `offenses` 跟着落库——只写 `until` 的话，重犯次数永远是 1，
+    /// 封禁时长也就永远停在第一档。
+    fn persist_ban(
+        &self,
+        ip: std::net::IpAddr,
+        outcome: &homewaf_acl::BanOutcome,
+        reason: &str,
+        now_secs: u64,
+    ) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        // 落库存归一化后的键，与控制台列表、解封接口保持一致
+        let key = self.bans.key_of(ip);
+        let record = BanRecord {
+            ip: key.to_string(),
+            until: outcome.until as i64,
+            offenses: outcome.offenses,
+            score: outcome.score,
+            reason: reason.to_string(),
+            manual: false,
+            created_at: now_secs as i64,
+        };
+        if let Err(e) = store.upsert_ban(&record, now_secs as i64) {
+            tracing::warn!(error = %e, ip = %ip, "写入封禁记录失败");
+        }
     }
 }
 
@@ -579,7 +627,7 @@ impl ProxyHttp for WafProxy {
         ctx.method = method.clone();
         ctx.user_agent = user_agent.clone().unwrap_or_default();
         ctx.query = query.clone();
-        ctx.headers = flatten_headers(&session.req_header().headers);
+        ctx.headers = Some(session.req_header().headers.clone());
 
         // 真实 IP 还原
         let client = realip::resolve(
@@ -1554,7 +1602,7 @@ impl ProxyHttp for WafProxy {
                     .with_query(query.clone().unwrap_or_default())
                     .with_user_agent(ctx.user_agent.clone())
                     .with_rule_names(ctx.matched_rule_names.clone())
-                    .with_headers(ctx.headers.clone());
+                    .with_headers(ctx.header_snapshot());
                     self.emit_event(event);
                 }
 
@@ -1592,19 +1640,12 @@ impl ProxyHttp for WafProxy {
                             );
 
                             // 封禁落库，重启后仍在
-                            if let Some(store) = &self.store {
-                                let record = BanRecord {
-                                    ip: ip.to_string(),
-                                    until: outcome.until as i64,
-                                    offenses: outcome.offenses,
-                                    score: outcome.score,
-                                    reason: verdict.rule_ids().join(","),
-                                    created_at: now_secs as i64,
-                                };
-                                if let Err(e) = store.upsert_ban(&record, now_secs as i64) {
-                                    tracing::warn!(error = %e, "写入封禁记录失败");
-                                }
-                            }
+                            self.persist_ban(
+                                ip,
+                                &outcome,
+                                &verdict.rule_ids().join(","),
+                                now_secs,
+                            );
                         }
                     }
                 }
@@ -1751,10 +1792,16 @@ impl ProxyHttp for WafProxy {
 
     /// 请求体检测。
     ///
-    /// 这个钩子在每个 chunk **转发前**调用，所以在这里返回错误时当前 chunk
-    /// 还没发给上游。但之前的 chunk 已经发出去了——流式模型下无法做到
-    /// "完整缓冲后统一检测"，这是有意的取舍：拦得住大部分攻击，
-    /// 代价是命中时上游可能收到不完整的请求（通常会自行报错）。
+    /// 这个钩子在每个 chunk **转发前**调用。chunk 一律先累积进缓冲，
+    /// 但只在「攒齐」时做一次全量扫描——中途的 chunk 直接放行：
+    /// 否则第 k 个 chunk 会对前 k-1 个已处理过的字节重新归一化 + 重扫，
+    /// 是 O(n²)，body 越大分块越多越糟。
+    /// 攒齐的两个时机：`end_of_stream`（最后一块；终止帧 body 为 None
+    /// 同样触发）或缓冲达到上限被截断。
+    ///
+    /// 代价：拦截决策延迟到 body 收完（小 body 无感，大上传最后一刻才拦），
+    /// 且命中时之前的 chunk 已经发给上游——流式模型下无法撤回，
+    /// 这是有意的取舍：拦得住攻击，代价是上游可能收到不完整的请求。
     async fn request_body_filter(
         &self,
         session: &mut Session,
@@ -1766,11 +1813,19 @@ impl ProxyHttp for WafProxy {
         let (Some(buffer), Some(state)) = (ctx.body_buffer.as_mut(), ctx.state.as_ref()) else {
             return Ok(());
         };
-        let Some(chunk) = body.as_ref() else {
-            return Ok(());
+
+        let grew = match body.as_ref() {
+            Some(chunk) => buffer.push(chunk),
+            None => false,
         };
 
-        buffer.push(chunk);
+        // 只在「攒齐」时做一次全量扫描：
+        // - end_of_stream：最后一块（终止帧 body 为 None 同样触发）
+        // - 本次 push 恰好把缓冲填满到截断点（grew=false 说明早已截断，
+        //   上一轮已经扫过，继续放行，避免超限后每 chunk 重扫退回 O(n²)）
+        if !end_of_stream && !(grew && buffer.is_truncated()) {
+            return Ok(());
+        }
 
         // 非 UTF-8 的 body 不做内容检测（可能是编码过的二进制）
         let Some(text) = buffer.as_str() else {
@@ -2032,6 +2087,16 @@ impl ProxyHttp for WafProxy {
             });
         }
 
+        // 平淡的成功请求在被打时不再逐条留痕：这条判断必须在 tracing 之前，
+        // 否则 15 个字段的 JSON 已经拼出来了，省下的只是磁盘、省不下 CPU。
+        if !crate::access_log::should_log(
+            status,
+            ctx.blocked,
+            !ctx.matched_rule_names.is_empty(),
+        ) {
+            return;
+        }
+
         tracing::info!(
             target: "homewaf.access",
 
@@ -2169,6 +2234,106 @@ async fn write_text(session: &mut Session, status: u16, body: &str) -> Result<bo
     Ok(true)
 }
 
+/// 静态文件内容缓存：按 `(mtime, size)` 校验，命中时直接复用 `Bytes`。
+///
+/// 静态站点每个请求都要 open + read + 分配一次完整文件内容，
+/// SPA 的 index.html 动辄几百 KB，每次请求都 memcpy 一遍很浪费。
+/// 缓存的是内容本身——`Bytes` 克隆只是引用计数 +1，没有拷贝；
+/// 文件一旦改动，mtime/size 变化即自动失效，不需要显式失效逻辑。
+#[derive(Default)]
+struct StaticCache {
+    files: HashMap<PathBuf, CachedStatic>,
+    /// 插入顺序，用于按容量淘汰
+    order: VecDeque<PathBuf>,
+    total_bytes: usize,
+}
+
+struct CachedStatic {
+    mtime: u128,
+    size: u64,
+    data: Bytes,
+}
+
+static STATIC_CACHE: OnceLock<Mutex<StaticCache>> = OnceLock::new();
+/// 单个文件的缓存上限。更大的文件（视频等）直接读，不占缓存预算
+const STATIC_CACHE_MAX_FILE: usize = 2 * 1024 * 1024;
+/// 缓存总容量上限，超出按插入顺序淘汰
+const STATIC_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+impl StaticCache {
+    fn insert(&mut self, path: PathBuf, entry: CachedStatic) {
+        if let Some(old) = self.files.remove(&path) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
+        }
+        self.total_bytes += entry.data.len();
+        self.files.insert(path.clone(), entry);
+        self.order.push_back(path);
+        while self.total_bytes > STATIC_CACHE_MAX_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(e) = self.files.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(e.data.len());
+            }
+        }
+    }
+}
+
+/// 读取静态文件，命中缓存时不碰磁盘。
+fn load_static_file(real: &Path) -> Option<Bytes> {
+    let meta = std::fs::metadata(real).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+
+    let cache = STATIC_CACHE.get_or_init(|| Mutex::new(StaticCache::default()));
+    // 拿不到 mtime 时跳过缓存，避免"同尺寸改写"被一直当作旧内容
+    if let Some(mtime) = mtime {
+        if let Ok(g) = cache.lock() {
+            if let Some(hit) = g.files.get(real) {
+                if hit.mtime == mtime && hit.size == size {
+                    return Some(hit.data.clone());
+                }
+            }
+        }
+    }
+
+    let data = Bytes::from(std::fs::read(real).ok()?);
+    if let Some(mtime) = mtime {
+        if data.len() <= STATIC_CACHE_MAX_FILE {
+            if let Ok(mut g) = cache.lock() {
+                g.insert(
+                    real.to_path_buf(),
+                    CachedStatic {
+                        mtime,
+                        size,
+                        data: data.clone(),
+                    },
+                );
+            }
+        }
+    }
+    Some(data)
+}
+
+/// 解析一个静态路径：canonicalize + 根目录校验 + 读内容。
+///
+/// 安全校验放在读内容之前——软链接指到站点根目录外时不要白读一遍文件。
+fn resolve_static(root: &Path, candidate: &Path, rel: &str) -> Option<(PathBuf, Bytes)> {
+    let real = std::fs::canonicalize(candidate).ok()?;
+    if !real.starts_with(root) || !is_safe_relative(rel) {
+        return None;
+    }
+    let data = load_static_file(&real)?;
+    Some((real, data))
+}
+
 /// 本地静态文件响应。
 ///
 /// 只允许 GET / HEAD；路径逐段检查，拒绝 `..` 与绝对路径段，
@@ -2202,25 +2367,20 @@ async fn serve_static(
         candidate.push(&app.static_site.index);
     }
 
-    let mut data = std::fs::read(&candidate).ok();
-    if data.is_none() && app.static_site.spa_fallback {
-        candidate = root.join(&app.static_site.index);
-        data = std::fs::read(&candidate).ok();
+    // canonicalize + 根目录校验 + 读内容（带缓存）。
+    // 文件不存在/不可读时才走 SPA 兜底，语义与逐段检查一致。
+    let mut resolved = resolve_static(&root, &candidate, rel);
+    if resolved.is_none() && app.static_site.spa_fallback {
+        resolved = resolve_static(&root, &root.join(&app.static_site.index), rel);
     }
-    let Some(data) = data else {
+    let Some((real, data)) = resolved else {
         return write_text(session, 404, "Not Found").await;
     };
-
-    // 防止软链接把文件指到站点根目录之外
-    let Ok(real) = std::fs::canonicalize(&candidate) else {
-        return write_text(session, 404, "Not Found").await;
-    };
-    if !real.starts_with(&root) || !is_safe_relative(rel) {
-        return write_text(session, 404, "Not Found").await;
-    }
 
     // 网页防篡改：基线比对。只在受保护目录内生效。
-    match crate::tamper::check_file(app, baseline, &real, &data) {
+    // 摘要按 mtime + size 缓存，文件没变时不再整文件重算 SHA-256
+    let digest = crate::tamper::file_digest(&real, data.as_ref());
+    match crate::tamper::check_file(app, baseline, &real, &digest, data.len() as u64) {
         crate::tamper::FileState::Modified | crate::tamper::FileState::Added => {
             let block = app.tamper.action == homewaf_config::TamperAction::Block;
             let act = if block { "block" } else { "log" };
@@ -2270,7 +2430,7 @@ async fn serve_static(
     } else {
         session.write_response_header(Box::new(resp), false).await?;
         session
-            .write_response_body(Some(Bytes::from(data)), true)
+            .write_response_body(Some(data), true)
             .await?;
     }
     Ok(true)
@@ -2482,6 +2642,9 @@ fn resolve_request_port(host: &str, local_port: Option<u16>, is_tls: bool) -> u1
 /// 路由、ACL、上游池都在 [`RuntimeState`] 里，热重载时整体替换；
 /// 这里的监听地址与 TLS 配置在启动时绑定，变更需要重启。
 pub struct ProxySettings {
+    /// worker 线程数，0 表示按 CPU 核数自动（tokio 默认）。
+    /// 注意这是每个 pingora service 各自拥有的线程数，互相不共享
+    pub workers: usize,
     /// 明文 HTTP 监听地址
     pub listen: Vec<String>,
     /// HTTPS 监听地址
@@ -2511,6 +2674,20 @@ pub struct ProxySettings {
 /// 从监听地址里取端口，如 `[::]:5667` / `0.0.0.0:80`。
 fn port_of_addr(addr: &str) -> Option<u16> {
     extract_port(addr)
+}
+
+/// 把 `workers: 0`（自动）解析成实际线程数。
+///
+/// 必须在进入 pingora 之前算好：tokio 的 `worker_threads(0)` 直接 panic
+/// （"Worker threads cannot be set to 0"），不存在"0=自动"的 fallback。
+fn resolve_workers(workers: usize) -> usize {
+    if workers == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    } else {
+        workers
+    }
 }
 
 /// 汇总所有**已启用**应用声明的监听端口。
@@ -2561,6 +2738,7 @@ fn spawn_listener_server(
     upstream_read_timeout: std::time::Duration,
     want_h2: bool,
     ports: Vec<(u16, bool)>,
+    workers: usize,
 ) {
     let names: Vec<String> = ports.iter().map(|(p, _)| p.to_string()).collect();
     let thread_name = format!("homewaf-listen-{}", names.join("-"));
@@ -2576,6 +2754,7 @@ fn spawn_listener_server(
             };
             if let Some(conf) = std::sync::Arc::get_mut(&mut server.configuration) {
                 conf.grace_period_seconds = Some(10);
+                conf.threads = resolve_workers(workers);
             }
 
             let proxy = WafProxy::new(state.clone(), bans, store, metrics, upstream_read_timeout);
@@ -2636,6 +2815,7 @@ fn spawn_dynamic_port_watcher(
     store: Option<Arc<Store>>,
     metrics: Arc<TrafficMetrics>,
     upstream_read_timeout: std::time::Duration,
+    workers: usize,
 ) {
     std::thread::Builder::new()
         .name("homewaf-listen-watcher".to_string())
@@ -2684,6 +2864,7 @@ fn spawn_dynamic_port_watcher(
                         upstream_read_timeout,
                         want_h2,
                         to_spawn,
+                        workers,
                     );
                 }
 
@@ -2818,7 +2999,10 @@ pub fn run(state: SharedState, settings: ProxySettings) -> anyhow::Result<()> {
     // 只能靠 kill -9 收场。单机部署没有摘流需求，10 秒足够排空短连接。
     if let Some(conf) = std::sync::Arc::get_mut(&mut server.configuration) {
         conf.grace_period_seconds = Some(10);
+        // pingora 默认 threads=1，全部请求（检测/落库/SHA-256）串行在单线程上。
+        conf.threads = resolve_workers(settings.workers);
     }
+    tracing::info!(workers = resolve_workers(settings.workers), "代理 worker 线程");
     server.bootstrap();
 
     // 封禁表由调用方创建并传入（控制台也要用同一个实例）
@@ -2845,10 +3029,14 @@ pub fn run(state: SharedState, settings: ProxySettings) -> anyhow::Result<()> {
         }
     }
 
-    // 恢复未过期的封禁，否则重启就等于给攻击者解封
+    // 恢复封禁记录，否则重启就等于给攻击者解封。
+    //
+    // 这里刻意用 `load_bans_history` 而不是 `load_active_bans`：已经过期但仍在
+    // 保留期内的记录也要恢复 `offenses`，否则重启一次重犯次数就归零，
+    // 同一个人反复来永远只判第一档时长。
     if let Some(store) = &store {
         let now = homewaf_acl::now_unix().max(0) as u64;
-        match store.load_active_bans(now as i64) {
+        match store.load_bans_history(now as i64) {
             Ok(records) => {
                 let count = records.len();
                 for r in &records {
@@ -2856,7 +3044,13 @@ pub fn run(state: SharedState, settings: ProxySettings) -> anyhow::Result<()> {
                         if r.reason == "manual" {
                             bans.manual_ban(ip, r.until as u64, r.offenses, now);
                         } else {
-                            bans.restore(ip, r.until as u64, r.offenses, now);
+                            bans.restore(
+                                ip,
+                                r.until as u64,
+                                r.offenses,
+                                r.created_at.max(0) as u64,
+                                now,
+                            );
                         }
                     }
                 }
@@ -3011,6 +3205,7 @@ pub fn run(state: SharedState, settings: ProxySettings) -> anyhow::Result<()> {
         watcher_store,
         watcher_metrics,
         watcher_timeout,
+        settings.workers,
     );
 
     server.add_service(service);
@@ -3021,6 +3216,8 @@ pub fn run(state: SharedState, settings: ProxySettings) -> anyhow::Result<()> {
     server.run(pingora::server::RunArgs::default());
     if let Some(store) = &store {
         persist_traffic(store, &settings.metrics, &flush_lock, i64::MIN, i64::MAX);
+        // 队列里可能还有未落盘的事件/封禁，等写盘线程清空再退出
+        store.flush_writes(std::time::Duration::from_secs(3));
         tracing::info!("流量聚合已兜底落库");
     }
     Ok(())
@@ -3029,6 +3226,58 @@ pub fn run(state: SharedState, settings: ProxySettings) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_cache_invalidates_when_file_changes() {
+        let dir = std::env::temp_dir().join(format!("hw-static-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("index.html");
+        std::fs::write(&f, b"v1").unwrap();
+        let real = std::fs::canonicalize(&f).unwrap();
+
+        assert_eq!(load_static_file(&real).unwrap().as_ref(), b"v1");
+        // 二次命中缓存，内容不变
+        assert_eq!(load_static_file(&real).unwrap().as_ref(), b"v1");
+
+        // 改写文件后必须拿到新内容（size 与 mtime 都变）
+        std::fs::write(&f, b"v2-longer").unwrap();
+        assert_eq!(load_static_file(&real).unwrap().as_ref(), b"v2-longer");
+
+        // 目录不是文件，不能进缓存
+        assert!(load_static_file(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_static_rejects_symlink_escape() {
+        let base = std::env::temp_dir().join(format!("hw-static-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"inside").unwrap();
+        let outside = base.join("secret.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        let link = root.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let root = std::fs::canonicalize(&root).unwrap();
+        // 根目录内的正常文件可解析
+        assert!(resolve_static(&root, &root.join("a.txt"), "a.txt").is_some());
+        // 软链接逃逸必须被拒
+        assert!(resolve_static(&root, &link, "link.txt").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_workers_maps_zero_to_cpu_count() {
+        // 显式配置原样透传
+        assert_eq!(resolve_workers(4), 4);
+        // 0 = 自动：tokio 不接受 0，必须在这里解析成 >= 1
+        assert!(resolve_workers(0) >= 1);
+    }
 
     #[test]
     fn strip_port_variants() {
@@ -3204,6 +3453,7 @@ applications:
             None,
             metrics,
             std::time::Duration::from_secs(300),
+            1,
         );
 
         assert!(wait_listening(p1), "应用声明的端口 {p1} 应被监听");

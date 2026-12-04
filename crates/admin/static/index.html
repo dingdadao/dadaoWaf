@@ -1685,8 +1685,47 @@ input, select, textarea { min-width: 0; }
 
       <!-- ========== 封禁 ========== -->
       <div class="page" data-page="bans">
+        <div class="grid" id="ban-stats"></div>
+
         <section class="card">
-          <header><h2>当前封禁</h2></header>
+          <header><h2>手动封禁</h2></header>
+          <form onsubmit="submitBan(event)">
+            <div>
+              <label for="ban-ip">IP 地址</label>
+              <input id="ban-ip" placeholder="203.0.113.9" autocomplete="off" required>
+            </div>
+            <div>
+              <label for="ban-mins">时长（分钟）</label>
+              <input id="ban-mins" type="number" min="1" max="43200" placeholder="60">
+            </div>
+            <div>
+              <label for="ban-reason">原因</label>
+              <input id="ban-reason" placeholder="留空记为 manual" autocomplete="off">
+            </div>
+            <div>
+              <label>&nbsp;</label>
+              <button type="submit" class="primary">封禁</button>
+            </div>
+            <label class="wide" style="display:flex;align-items:center;gap:8px;color:var(--text)">
+              <input id="ban-permanent" type="checkbox" style="width:auto" onchange="syncBanForm()">
+              永久封禁（不设截止时间，需手动解封）
+            </label>
+            <div class="hint" id="ban-hint"></div>
+          </form>
+        </section>
+
+        <section class="card">
+          <header>
+            <h2>封禁列表</h2>
+            <div class="filters">
+              <select id="ban-filter" onchange="renderBans()">
+                <option value="all">全部</option>
+                <option value="active">生效中</option>
+                <option value="history">历史记录</option>
+              </select>
+              <input id="ban-q" placeholder="搜索 IP / 原因" oninput="renderBans()">
+            </div>
+          </header>
           <div id="bans"></div>
         </section>
       </div>
@@ -2114,9 +2153,26 @@ const api = async (path, opts = {}) => {
     showLogin('请登录管理控制台');
     throw new Error('需要认证');
   }
-  if (!res.ok) throw new Error((await res.text()) || res.statusText);
+  if (!res.ok) throw new Error(errorText(res.status, await res.text(), res.statusText));
   return res.status === 204 ? null : res.json();
 };
+
+/// 把失败响应压成一句能看懂的话。
+///
+/// 网关类错误（502/503/504）返回的是 HTML 错误页，直接塞进页面就是一大坨标签，
+/// 用户只能看到「加载失败：<!DOCTYPE html>…」——真正的原因（代理没连上管理面）
+/// 反而被埋掉了，所以这里统一换成人话。
+function errorText(status, raw, fallback) {
+  const text = (raw || '').trim();
+  const html = !text || text.startsWith('<');
+  if (html) {
+    if (status === 502 || status === 503) return `管理面暂时不可达（${status}）：代理无法连到管理端口，请检查回环连通性与防火墙`;
+    if (status === 504) return '管理面响应超时（504）';
+    return `请求失败（${status}）${fallback ? ' · ' + fallback : ''}`;
+  }
+  const t = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return t.length > 200 ? t.slice(0, 200) + '…' : t;
+}
 
 /// 认证失败时弹出登录框。msg 为空表示静默弹出，不覆盖页面内容。
 function showLogin(msg) {
@@ -5641,21 +5697,114 @@ async function deleteSub(kind, name) {
 // ============================================================
 // 封禁
 // ============================================================
+/// 封禁列表数据。渲染与筛选分离：切筛选条件不重新请求接口
+let BANS = [];
+
 async function loadBans() {
   const el = document.getElementById('bans');
   try {
-    const bans = await api('/bans');
-    if (!bans.length) { el.innerHTML = '<div class="empty">当前没有封禁</div>'; return; }
-    el.innerHTML = `<table>
-      <thead><tr><th>IP</th><th>剩余</th><th>次数</th><th>原因</th><th></th></tr></thead>
-      <tbody>${bans.map(b => `<tr>
-        <td><code>${esc(b.ip)}</code></td>
-        <td>${fmtDuration(b.remaining_secs)}</td>
-        <td>${b.offenses}</td>
-        <td><code>${esc(b.reason)}</code></td>
-        <td><button class="danger" onclick="unban('${esc(b.ip)}')">解封</button></td>
-      </tr>`).join('')}</tbody></table>`;
+    BANS = await api('/bans');
+    renderBans();
   } catch (e) { el.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
+}
+
+function renderBans() {
+  const el = document.getElementById('bans');
+  const stats = document.getElementById('ban-stats');
+  const active = BANS.filter(b => b.active);
+  const permanent = BANS.filter(b => b.permanent && b.active);
+  stats.innerHTML = `
+    <div class="stat danger"><div class="label">生效中</div><div class="value">${active.length}</div></div>
+    <div class="stat"><div class="label">其中永久封禁</div><div class="value">${permanent.length}</div></div>
+    <div class="stat"><div class="label">历史记录</div><div class="value">${BANS.length - active.length}</div></div>
+    <div class="stat"><div class="label">累计封禁次数</div><div class="value">${BANS.reduce((n, b) => n + (b.offenses || 0), 0)}</div></div>`;
+
+  const filter = document.getElementById('ban-filter').value;
+  const q = document.getElementById('ban-q').value.trim().toLowerCase();
+  let rows = BANS.filter(b => filter === 'all' || (filter === 'active' ? b.active : !b.active));
+  if (q) {
+    rows = rows.filter(b =>
+      String(b.ip).toLowerCase().includes(q) || String(b.reason || '').toLowerCase().includes(q));
+  }
+
+  if (!rows.length) {
+    el.innerHTML = `<div class="empty">${BANS.length ? '没有符合条件的记录' : '暂无封禁记录'}</div>`;
+    return;
+  }
+
+  el.innerHTML = `<table>
+    <thead><tr>
+      <th>IP</th><th>状态</th><th>次数</th><th>本次时长</th><th>剩余</th>
+      <th>来源</th><th>原因</th><th>首次封禁</th><th></th>
+    </tr></thead>
+    <tbody>${rows.map(b => {
+      const state = b.revoked ? '<span class="tag">已解封</span>'
+        : b.permanent && b.active ? '<span class="tag deny">永久</span>'
+        : b.active ? '<span class="tag deny">封禁中</span>'
+        : '<span class="tag">已过期</span>';
+      const times = b.offenses > 1
+        ? `<b style="color:var(--warn)">${b.offenses}</b>` : b.offenses;
+      const dur = b.duration_secs == null ? '永久' : fmtDuration(b.duration_secs);
+      const left = !b.active ? '—' : b.permanent ? '永久' : fmtDuration(b.remaining_secs);
+      const origin = b.manual ? '手动' : '自动';
+      const ops = [];
+      if (b.active) ops.push(`<button class="danger" onclick="unban('${esc(b.ip)}')">解封</button>`);
+      if (!(b.permanent && b.active)) {
+        ops.push(`<button onclick="banForever('${esc(b.ip)}')">永久封禁</button>`);
+      }
+      return `<tr>
+        <td><code>${esc(b.ip)}</code></td>
+        <td>${state}</td>
+        <td>${times}</td>
+        <td>${dur}</td>
+        <td>${left}</td>
+        <td>${origin}</td>
+        <td><code>${esc(b.reason || '-')}</code></td>
+        <td>${b.created_at ? fmtTime(b.created_at) : '-'}</td>
+        <td style="white-space:nowrap">${ops.join(' ')}</td>
+      </tr>`;
+    }).join('')}</tbody></table>`;
+}
+
+/// 永久封禁优先，勾选后时长输入框禁用，避免「填了时长又勾永久」的歧义
+function syncBanForm() {
+  const perm = document.getElementById('ban-permanent').checked;
+  const mins = document.getElementById('ban-mins');
+  mins.disabled = perm;
+  if (perm) mins.value = '';
+  document.getElementById('ban-hint').textContent = perm
+    ? '永久封禁不会自动到期，只能手动解封；重启后依然生效。'
+    : '';
+}
+
+async function submitBan(ev) {
+  ev.preventDefault();
+  const ip = document.getElementById('ban-ip').value.trim();
+  const permanent = document.getElementById('ban-permanent').checked;
+  const mins = parseInt(document.getElementById('ban-mins').value || '', 10);
+  const reason = document.getElementById('ban-reason').value.trim();
+  if (!ip) return;
+  if (!permanent && (!mins || mins <= 0)) { showMsg('请填时长，或勾选永久封禁', 'error'); return; }
+
+  const body = { ip, permanent };
+  if (!permanent) body.duration_secs = mins * 60;
+  if (reason) body.reason = reason;
+
+  try {
+    const res = await api('/bans', { method: 'POST', body: JSON.stringify(body) });
+    showMsg(permanent ? `已永久封禁 ${ip}` : `已封禁 ${ip}，时长 ${mins} 分钟`);
+    document.getElementById('ban-ip').value = '';
+    document.getElementById('ban-reason').value = '';
+    loadBans(); loadStatistics();
+  } catch (e) { showMsg('封禁失败：' + e.message, 'error'); }
+}
+
+async function banForever(ip) {
+  if (!confirm(`把 ${ip} 改为永久封禁？之后只能手动解封。`)) return;
+  try {
+    await api('/bans', { method: 'POST', body: JSON.stringify({ ip, permanent: true }) });
+    showMsg(`已永久封禁 ${ip}`); loadBans(); loadStatistics();
+  } catch (e) { showMsg('操作失败：' + e.message, 'error'); }
 }
 
 async function unban(ip) {

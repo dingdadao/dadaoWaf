@@ -30,7 +30,9 @@ pub mod feed;
 pub mod http;
 pub mod prefix;
 
-pub use ban::{BanOutcome, BanStatus, BanTable};
+pub use ban::{
+    is_permanent, BanEntry, BanOutcome, BanStatus, BanTable, PERMANENT_UNTIL,
+};
 pub use feed::{apply_guards, parse as parse_feed, FeedError, GuardOutcome, ParsedFeed};
 pub use http::{fetch as fetch_feed, FetchError};
 pub use prefix::PrefixMap;

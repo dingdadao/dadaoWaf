@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 pub use body::{should_inspect_content_type, BodyBuffer, DEFAULT_MAX_INSPECT_BYTES};
 pub use matcher::{Matcher, MatcherError};
-pub use normalize::{normalize, Normalized, MAX_DECODE_ROUNDS};
+pub use normalize::{normalize, normalize_canonical, Normalized, MAX_DECODE_ROUNDS};
 pub use rule::{Action, Category, Rule, RuleMeta, RuleSource, Severity, Target, BUILTIN_RULES};
 pub use whitelist::{Exemption, WhitelistRule};
 
@@ -279,12 +279,14 @@ impl Engine {
             return;
         }
 
-        let normalized = normalize(value);
-        if normalized.canonical.is_empty() {
+        // 只需要 canonical：正常值零拷贝借用，变形值才分配。
+        // 这里不产出 raw/decoded——那是日志溯源才需要的
+        let canonical = normalize_canonical(value);
+        if canonical.is_empty() {
             return;
         }
 
-        for idx in self.matcher.scan(&normalized.canonical) {
+        for idx in self.matcher.scan(&canonical) {
             let Some(rule) = self.matcher.rule(idx) else {
                 continue;
             };
@@ -313,7 +315,7 @@ impl Engine {
                     rule.action
                 },
                 immediate: rule.immediate && !rule.shadow,
-                evidence: truncate(&normalized.canonical, 120),
+                evidence: truncate(&canonical, 120),
             });
         }
     }
