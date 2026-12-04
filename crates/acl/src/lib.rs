@@ -1,11 +1,24 @@
 //! IP 访问控制。
 //!
-//! 匹配顺序（越具体越优先）：
-//! 1. 应用专属白名单 → 2. 应用专属手动黑名单
-//! 3. 全局白名单     → 4. 全局手动黑名单
-//! 5. 内网网段策略   → 6. 订阅黑名单 → 7. 正常流程
+//! 判定顺序固定，第一条命中即返回：
 //!
-//! 白名单永远优先于黑名单：用户显式加白某台机器，不应该被自动封禁推翻。
+//! | 顺序 | 阶段 | 命中结果 | 能否被下一阶段推翻 |
+//! |---|---|---|---|
+//! | 0 | 硬封（`action: block`） | 直接拒绝 | 不能，白名单也救不了 |
+//! | 1 | 应用白名单 | 放行并跳过检测 | — |
+//! | 2 | 应用黑名单 | 403 | — |
+//! | 3 | 全局白名单 | 放行并跳过检测 | — |
+//! | 4 | 全局黑名单 | 403 | — |
+//! | 5 | 内网网段 | 按 `private_network.action` | — |
+//! | 6 | 订阅黑名单 | 403（内网除外） | — |
+//! | 7 | 默认策略 | `acl.mode` 决定放行或拒绝 | — |
+//!
+//! 为什么硬封排在最前：它是"这台机器已经失陷/正在打你"的最终结论，
+//! 管理员不会希望它被一条顺手加的白名单救回来。普通黑名单（`deny`）
+//! 仍然让位于白名单——那是日常运维里更常见的诉求。
+//!
+//! `acl.mode: whitelist` 时第 7 步改为拒绝：不想维护黑名单的部署只写白名单，
+//! 其余来源连检测都不必做。内网与白名单照常放行。
 //!
 //! 内网网段不参与订阅黑名单：公共订阅源常把 `10.0.0.0/8` 这类 bogon
 //! 整段收进来，会误伤内网回源与健康检查。管理员手写的黑名单仍然生效，
@@ -24,8 +37,9 @@ pub use prefix::PrefixMap;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::Path;
 
-use homewaf_config::{AclConfig, PrivateNetworkAction};
+use homewaf_config::{AclConfig, AclMode, PrivateNetworkAction};
 use ipnet::IpNet;
 
 /// 规则动作。
@@ -33,6 +47,8 @@ use ipnet::IpNet;
 pub enum RuleAction {
     Allow,
     Deny,
+    /// 硬封：最先判定，白名单不能推翻
+    Block,
 }
 
 /// 一条 ACL 规则。通常来自数据库，而不是配置文件。
@@ -70,6 +86,19 @@ impl AclRule {
             id: id.into(),
             cidr,
             action: RuleAction::Deny,
+            scope: None,
+            expires_at: None,
+            note: None,
+            from_feed: false,
+        }
+    }
+
+    /// 硬封规则：最先判定，白名单不能推翻。
+    pub fn block(id: impl Into<String>, cidr: IpNet) -> Self {
+        Self {
+            id: id.into(),
+            cidr,
+            action: RuleAction::Block,
             scope: None,
             expires_at: None,
             note: None,
@@ -133,8 +162,12 @@ pub enum Reason {
     ManualAllow { rule: String },
     /// 手动黑名单
     ManualDeny { rule: String },
+    /// 硬封：最高优先级，白名单不能推翻
+    HardBlock { rule: String },
     /// 内网网段
     PrivateNetwork,
+    /// 白名单模式下没有任何规则命中
+    NotAllowlisted,
 }
 
 impl Reason {
@@ -142,8 +175,15 @@ impl Reason {
         match self {
             Reason::ManualAllow { rule } => format!("白名单规则 {rule}"),
             Reason::ManualDeny { rule } => format!("黑名单规则 {rule}"),
+            Reason::HardBlock { rule } => format!("硬封规则 {rule}"),
             Reason::PrivateNetwork => "内网网段".to_string(),
+            Reason::NotAllowlisted => "不在白名单内（acl.mode=whitelist）".to_string(),
         }
+    }
+
+    /// 是否属于「直接断开、不留检测余地」的处置。
+    pub fn is_hard_block(&self) -> bool {
+        matches!(self, Reason::HardBlock { .. })
     }
 }
 
@@ -153,6 +193,8 @@ struct ScopeRules {
     allow: PrefixMap<RuleRef>,
     /// 手动黑名单
     deny: PrefixMap<RuleRef>,
+    /// 硬封：判定顺序在所有规则之前
+    block: PrefixMap<RuleRef>,
     /// 订阅生成的黑名单，单独存放：内网网段需要能跳过它
     feed_deny: PrefixMap<RuleRef>,
 }
@@ -167,6 +209,9 @@ impl ScopeRules {
             RuleAction::Allow => {
                 self.allow.insert(rule.cidr, reference);
             }
+            RuleAction::Block => {
+                self.block.insert(rule.cidr, reference);
+            }
             RuleAction::Deny if rule.from_feed => {
                 self.feed_deny.insert(rule.cidr, reference);
             }
@@ -174,6 +219,13 @@ impl ScopeRules {
                 self.deny.insert(rule.cidr, reference);
             }
         }
+    }
+
+    /// 硬封命中。
+    fn check_block(&self, ip: IpAddr) -> Option<Decision> {
+        self.block
+            .lookup(ip)
+            .map(|r| Decision::Deny(Reason::HardBlock { rule: r.id.clone() }))
     }
 
     /// 白名单命中。
@@ -198,7 +250,7 @@ impl ScopeRules {
     }
 
     fn len(&self) -> usize {
-        self.allow.len() + self.deny.len() + self.feed_deny.len()
+        self.allow.len() + self.deny.len() + self.block.len() + self.feed_deny.len()
     }
 }
 
@@ -210,6 +262,7 @@ pub struct Acl {
     private: Vec<IpNet>,
     private_action: PrivateNetworkAction,
     ipv6_prefix_match: u8,
+    mode: AclMode,
 }
 
 impl Acl {
@@ -245,13 +298,28 @@ impl Acl {
             private: config.private_network.cidrs.clone(),
             private_action: config.private_network.action,
             ipv6_prefix_match: config.ipv6_prefix_match,
+            mode: config.mode,
         }
     }
 
     /// 判定某个 IP 在某个应用下的处置。
+    ///
+    /// 顺序见模块文档：硬封 → 白名单 → 黑名单 → 内网 → 订阅 → 默认策略。
     pub fn check(&self, ip: IpAddr, app_id: Option<&str>) -> Decision {
         let ip = normalize(ip);
         let private = self.is_private(ip);
+
+        // 0. 硬封：应用级 + 全局，白名单不能推翻
+        if let Some(app) = app_id {
+            if let Some(rules) = self.by_app.get(app) {
+                if let Some(d) = rules.check_block(ip) {
+                    return d;
+                }
+            }
+        }
+        if let Some(d) = self.global.check_block(ip) {
+            return d;
+        }
 
         // 1/2. 应用专属规则优先（更具体）
         if let Some(app) = app_id {
@@ -281,11 +349,13 @@ impl Acl {
 
         // 5. 内网网段策略：公共订阅覆盖全网，不能让它决定内网流量的命运
         if private {
-            return match self.private_action {
-                PrivateNetworkAction::Allow => Decision::Allow(Reason::PrivateNetwork),
-                PrivateNetworkAction::Deny => Decision::Deny(Reason::PrivateNetwork),
-                PrivateNetworkAction::Normal => Decision::Normal,
-            };
+            match self.private_action {
+                PrivateNetworkAction::Allow => return Decision::Allow(Reason::PrivateNetwork),
+                PrivateNetworkAction::Deny => return Decision::Deny(Reason::PrivateNetwork),
+                // 内网「不特殊处理」时要继续落到默认策略：
+                // 黑名单模式下是放行，白名单模式下是拒绝
+                PrivateNetworkAction::Normal => {}
+            }
         }
 
         // 6. 订阅黑名单
@@ -293,7 +363,28 @@ impl Acl {
             return d;
         }
 
-        Decision::Normal
+        // 7. 默认策略：白名单模式下不命中即拒绝
+        match self.mode {
+            AclMode::Whitelist => Decision::Deny(Reason::NotAllowlisted),
+            AclMode::Blacklist => Decision::Normal,
+        }
+    }
+
+    /// 路由前的硬封判定。
+    ///
+    /// 此时还没解析 Host，拿不到应用 id，所以只看全局硬封规则；
+    /// 应用级硬封由 `check` 在路由之后补判。命中的请求连域名解析、
+    /// 路由匹配、日志字段拼装都不做，直接断开。
+    pub fn precheck(&self, ip: IpAddr) -> Option<Reason> {
+        match self.global.check_block(normalize(ip)) {
+            Some(Decision::Deny(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// 当前默认策略。
+    pub fn mode(&self) -> AclMode {
+        self.mode
     }
 
     fn is_private(&self, ip: IpAddr) -> bool {
@@ -341,6 +432,7 @@ pub fn rules_from_config(config: &AclConfig) -> Vec<AclRule> {
             cidr: r.cidr,
             action: match r.action {
                 homewaf_config::AclRuleAction::Allow => RuleAction::Allow,
+                homewaf_config::AclRuleAction::Block => RuleAction::Block,
                 homewaf_config::AclRuleAction::Deny => RuleAction::Deny,
             },
             scope: r.scope.clone(),
@@ -349,6 +441,76 @@ pub fn rules_from_config(config: &AclConfig) -> Vec<AclRule> {
             from_feed: false,
         })
         .collect()
+}
+
+/// 读取 `acl.rule_files` 里的外部名单。
+///
+/// 之所以把名单放在独立文件里：封禁表动辄上千行，塞进 YAML 既难 review
+/// 也没法让脚本直接覆盖。文件格式复用订阅解析（一行一个 CIDR，`#` / `;` 注释，
+/// 裸 IP 自动补 `/32`），所以导出/搬运订阅源的流程可以直接套用。
+///
+/// `base` 是相对路径的基准目录：配置文件模式传配置文件所在目录，
+/// 数据库模式传进程工作目录。
+///
+/// 文件读不到直接返回错误——名单是安全边界，静默当成空名单等于悄悄放行。
+pub fn load_rule_files(
+    files: &[homewaf_config::AclRuleFileConfig],
+    base: &Path,
+) -> Result<Vec<AclRule>, String> {
+    let mut out = Vec::new();
+
+    for (file_index, file) in files.iter().enumerate() {
+        if !file.enabled {
+            continue;
+        }
+        let raw = Path::new(file.path.trim());
+        let path = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            base.join(raw)
+        };
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("名单文件 {} 读取失败：{e}", path.display()))?;
+        let parsed = feed::parse(&text, file.format)
+            .map_err(|e| format!("名单文件 {} 解析失败：{e}", path.display()))?;
+
+        let mut kept = 0usize;
+        let mut skipped_prefix = 0usize;
+        for (i, net) in parsed.entries.iter().enumerate() {
+            // /0 在名单文件里几乎总是格式错误（或订阅源投毒），
+            // 白名单 /0 等于关防护，硬封 /0 等于关站，一律丢弃。
+            if net.prefix_len() == 0 {
+                skipped_prefix += 1;
+                continue;
+            }
+            out.push(AclRule {
+                id: format!("file:{file_index}:{i}"),
+                cidr: *net,
+                action: match file.action {
+                    homewaf_config::AclRuleAction::Allow => RuleAction::Allow,
+                    homewaf_config::AclRuleAction::Block => RuleAction::Block,
+                    homewaf_config::AclRuleAction::Deny => RuleAction::Deny,
+                },
+                scope: file.scope.clone(),
+                expires_at: None,
+                note: file.note.clone(),
+                from_feed: false,
+            });
+            kept += 1;
+        }
+
+        if parsed.skipped > 0 || skipped_prefix > 0 {
+            tracing::warn!(
+                file = %path.display(),
+                skipped = parsed.skipped,
+                skipped_prefix,
+                "名单文件存在无法解析或被丢弃的条目"
+            );
+        }
+        tracing::info!(file = %path.display(), rules = kept, "外部名单已加载");
+    }
+
+    Ok(out)
 }
 
 /// 订阅状态的读写接口。
@@ -383,6 +545,7 @@ impl FeedState for NoFeedState {
 pub fn load_group(
     group: &homewaf_config::IpGroup,
     previous: &[ipnet::IpNet],
+    skip_delta_check: bool,
 ) -> Result<(Vec<AclRule>, Vec<ipnet::IpNet>), String> {
     let max_bytes = group.guards.max_response_bytes.as_bytes() as usize;
     let (text, format) = match group.source.kind {
@@ -406,7 +569,18 @@ pub fn load_group(
 
     let parsed = feed::parse(&text, format).map_err(|e| format!("解析失败：{e}"))?;
 
-    let entries = match feed::apply_guards(parsed.entries, previous, &group.guards) {
+    // 强制更新：仅跳过「变更幅度」这道软护栏（防止上游列表大幅正常变动被误拦），
+    // 但保留 /0、最小前缀、条目数上限等硬安全边界——这些防的是投毒，不能被绕过。
+    let guards = if skip_delta_check {
+        homewaf_config::IpGroupGuards {
+            max_delta_ratio: f32::INFINITY,
+            ..group.guards.clone()
+        }
+    } else {
+        group.guards.clone()
+    };
+
+    let entries = match feed::apply_guards(parsed.entries, previous, &guards) {
         feed::GuardOutcome::Accepted(v) => v,
         feed::GuardOutcome::PartiallyAccepted { entries, dropped } => {
             tracing::warn!(group = %group.name, dropped, "部分条目前缀过短，已丢弃");
@@ -432,6 +606,7 @@ pub fn load_group(
 pub fn load_enabled_groups(
     groups: &[homewaf_config::IpGroup],
     state: &dyn FeedState,
+    force_name: Option<&str>,
 ) -> (Vec<AclRule>, Vec<(String, String)>) {
     let mut rules = Vec::new();
     let mut failures = Vec::new();
@@ -439,17 +614,20 @@ pub fn load_enabled_groups(
 
     for group in groups.iter().filter(|g| g.enabled) {
         let previous = state.previous(&group.name);
+        // 强制更新：只对指定组生效——无视检查间隔立即联网，并跳过变更幅度软护栏
+        let force = force_name == Some(group.name.as_str());
 
-        let due = match state.updated_at(&group.name) {
-            Some(at) => now.saturating_sub(at) >= group.source.interval.as_secs() as i64,
-            None => true,
-        };
+        let due = force
+            || match state.updated_at(&group.name) {
+                Some(at) => now.saturating_sub(at) >= group.source.interval.as_secs() as i64,
+                None => true,
+            };
         if !due && !previous.is_empty() {
             rules.extend(feed::rules_from_group(group, &previous));
             continue;
         }
 
-        match load_group(group, &previous) {
+        match load_group(group, &previous, force) {
             Ok((r, entries)) => {
                 tracing::info!(
                     group = %group.name,
@@ -736,12 +914,159 @@ mod tests {
             homewaf_config::IpGroupAction::Block,
         )];
         let started = std::time::Instant::now();
-        let (rules, failures) = load_enabled_groups(&groups, &state);
+        let (rules, failures) = load_enabled_groups(&groups, &state, None);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         assert!(failures.is_empty());
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].cidr, net("1.2.3.0/24"));
         assert_eq!(rules[0].action, RuleAction::Deny);
+    }
+
+    #[test]
+    fn hard_block_beats_whitelist() {
+        let rules = vec![
+            AclRule::allow("allow-office", net("203.0.113.9/32")),
+            AclRule::block("kill-switch", net("203.0.113.0/24")),
+        ];
+        let acl = Acl::build(&config(), &rules, 0);
+        // 硬封排在最前：这条机器已经被判定为失陷/攻击源，白名单救不回来
+        assert_eq!(
+            acl.check(ip("203.0.113.9"), None),
+            Decision::Deny(Reason::HardBlock {
+                rule: "kill-switch".to_string()
+            })
+        );
+        assert_eq!(
+            acl.precheck(ip("203.0.113.9")),
+            Some(Reason::HardBlock {
+                rule: "kill-switch".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn precheck_ignores_allow_and_deny() {
+        let rules = vec![
+            AclRule::allow("allow", net("203.0.113.9/32")),
+            AclRule::deny("ban", net("203.0.113.10/32")),
+        ];
+        let acl = Acl::build(&config(), &rules, 0);
+        // 路由前只关心硬封，白名单/黑名单都要拿到 Host 之后才能判
+        assert_eq!(acl.precheck(ip("203.0.113.9")), None);
+        assert_eq!(acl.precheck(ip("203.0.113.10")), None);
+    }
+
+    #[test]
+    fn app_scoped_block_only_hits_that_app() {
+        let rules = vec![
+            AclRule::allow("global-allow", net("203.0.113.9/32")),
+            AclRule::block("nas-kill", net("203.0.113.9/32")).with_scope("nas"),
+        ];
+        let acl = Acl::build(&config(), &rules, 0);
+        assert!(acl.check(ip("203.0.113.9"), Some("nas")).is_denied());
+        assert!(acl.check(ip("203.0.113.9"), Some("photos")).is_allowed());
+        // 应用级硬封不在路由前判定：那时还不知道是哪个应用
+        assert_eq!(acl.precheck(ip("203.0.113.9")), None);
+    }
+
+    #[test]
+    fn whitelist_mode_denies_unlisted() {
+        let mut cfg = config();
+        cfg.mode = AclMode::Whitelist;
+        let rules = vec![AclRule::allow("allow-home", net("203.0.113.9/32"))];
+        let acl = Acl::build(&cfg, &rules, 0);
+
+        assert!(acl.check(ip("203.0.113.9"), None).is_allowed());
+        assert_eq!(
+            acl.check(ip("198.51.100.7"), None),
+            Decision::Deny(Reason::NotAllowlisted)
+        );
+    }
+
+    #[test]
+    fn whitelist_mode_still_allows_private_network() {
+        let mut cfg = config();
+        cfg.mode = AclMode::Whitelist;
+        let acl = Acl::build(&cfg, &[], 0);
+        // 内网优先于默认拒绝：家庭/办公内网不该被白名单模式挡在门外
+        assert_eq!(
+            acl.check(ip("192.168.1.50"), None),
+            Decision::Allow(Reason::PrivateNetwork)
+        );
+        // 内网关闭自动放行后，同样落到默认拒绝
+        cfg.private_network.action = PrivateNetworkAction::Normal;
+        let acl = Acl::build(&cfg, &[], 0);
+        assert_eq!(
+            acl.check(ip("192.168.1.50"), None),
+            Decision::Deny(Reason::NotAllowlisted)
+        );
+    }
+
+    #[test]
+    fn whitelist_mode_still_honours_manual_deny() {
+        let mut cfg = config();
+        cfg.mode = AclMode::Whitelist;
+        let rules = vec![
+            AclRule::allow("allow-office", net("203.0.113.9/32")),
+            AclRule::deny("ban-one", net("203.0.113.10/32")),
+        ];
+        let acl = Acl::build(&cfg, &rules, 0);
+        assert!(acl.check(ip("203.0.113.9"), None).is_allowed());
+        assert_eq!(
+            acl.check(ip("203.0.113.10"), None),
+            Decision::Deny(Reason::ManualDeny {
+                rule: "ban-one".to_string()
+            })
+        );
+        // 剩下的既不在白名单也不在黑名单 → 默认拒绝
+        assert_eq!(
+            acl.check(ip("203.0.113.11"), None),
+            Decision::Deny(Reason::NotAllowlisted)
+        );
+    }
+
+    #[test]
+    fn rule_file_is_loaded_with_comments_and_bare_ips() {
+        let dir = std::env::temp_dir().join(format!("homewaf-acl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.txt");
+        std::fs::write(
+            &path,
+            "# 攻击源\n203.0.113.0/24\n198.51.100.7 ; 裸 IP 自动补 /32\n0.0.0.0/0\n",
+        )
+        .unwrap();
+
+        let files = vec![homewaf_config::AclRuleFileConfig {
+            path: "block.txt".to_string(),
+            action: homewaf_config::AclRuleAction::Block,
+            scope: None,
+            format: homewaf_config::FeedFormat::Auto,
+            enabled: true,
+            note: Some("测试名单".to_string()),
+        }];
+        let rules = load_rule_files(&files, &dir).unwrap();
+        // /0 被丢弃，其余两条保留
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].cidr, net("203.0.113.0/24"));
+        assert_eq!(rules[1].cidr, net("198.51.100.7/32"));
+        assert!(rules.iter().all(|r| r.action == RuleAction::Block));
+
+        let acl = Acl::build(&config(), &rules, 0);
+        assert!(acl.check(ip("203.0.113.5"), None).is_denied());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_rule_file_is_an_error() {
+        let files = vec![homewaf_config::AclRuleFileConfig {
+            path: "definitely-missing-list.txt".to_string(),
+            action: homewaf_config::AclRuleAction::Deny,
+            scope: None,
+            format: homewaf_config::FeedFormat::Auto,
+            enabled: true,
+            note: None,
+        }];
+        assert!(load_rule_files(&files, Path::new(".")).is_err());
     }
 
     #[test]
@@ -759,7 +1084,7 @@ mod tests {
             "http://127.0.0.1:1/none",
             homewaf_config::IpGroupAction::Allow,
         )];
-        let (rules, failures) = load_enabled_groups(&groups, &state);
+        let (rules, failures) = load_enabled_groups(&groups, &state, None);
         assert_eq!(failures.len(), 1);
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].cidr, net("4.5.6.0/24"));

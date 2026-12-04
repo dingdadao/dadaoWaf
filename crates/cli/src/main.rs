@@ -212,7 +212,13 @@ fn cmd_validate(path: &str, strict: bool) -> anyhow::Result<ExitCode> {
                 config
                     .applications
                     .iter()
-                    .map(|a| a.upstreams.len())
+                    .map(|a| {
+                        a.upstreams.len()
+                            + a.domain_upstreams
+                                .iter()
+                                .map(|d| d.upstreams.len())
+                                .sum::<usize>()
+                    })
                     .sum::<usize>(),
                 config.ip_groups.len(),
                 config.rule_feeds.len()
@@ -288,7 +294,7 @@ fn cmd_route(
     println!("请求: {host}{request_path}");
 
     let Some(hit) = router.resolve(host, port, request_path) else {
-        println!("  未匹配任何应用 → 返回 444（直接断开，不泄露指纹）");
+        println!("  未匹配任何应用 → 代理返回 403（未配置域名/IP 直连，记 ACL 事件）");
         return Ok(ExitCode::SUCCESS);
     };
 
@@ -305,18 +311,41 @@ fn cmd_route(
         None => "无",
     };
 
+    // 域名级上游：同一应用内不同域名各去各的源站
+    match hit.domain_upstream_index {
+        Some(i) => {
+            let rule = &app.domain_upstreams[i];
+            println!("  域名级上游: #{} ← {}", i + 1, rule.domains.join(", "));
+        }
+        None => println!("  域名级上游: 无（该 Host 用应用默认上游）"),
+    }
+
     match router.route_of(&hit) {
         Some(route) => {
             println!("  路由: {} [{}]", route.path, kind);
             if let Some(rw) = &route.rewrite {
                 println!("  重写: {:?} → {:?}", rw.mode, rw.value);
             }
-            let upstreams = route.upstreams.as_deref().unwrap_or(&app.upstreams);
+            // 优先级与运行时一致：路由专属 > 域名专属 > 应用默认
+            let upstreams = route
+                .upstreams
+                .as_deref()
+                .or_else(|| {
+                    hit.domain_upstream_index
+                        .map(|i| app.domain_upstreams[i].upstreams.as_slice())
+                        .filter(|u| !u.is_empty())
+                })
+                .unwrap_or(&app.upstreams);
             print_upstreams(upstreams);
         }
         None => {
             println!("  路由: 未匹配（使用应用默认上游）");
-            print_upstreams(&app.upstreams);
+            let upstreams = hit
+                .domain_upstream_index
+                .map(|i| app.domain_upstreams[i].upstreams.as_slice())
+                .filter(|u| !u.is_empty())
+                .unwrap_or(&app.upstreams);
+            print_upstreams(upstreams);
         }
     }
 
@@ -329,17 +358,14 @@ fn print_upstreams(upstreams: &[homewaf_config::Upstream]) {
         return;
     }
     for (i, u) in upstreams.iter().enumerate() {
-        let port = u.port.map(|p| format!(":{p}")).unwrap_or_default();
         let backup = if u.backup { " [backup]" } else { "" };
-        println!(
-            "  上游{}: {}://{}{}{} weight={}",
-            i + 1,
-            scheme_str(u.scheme),
-            u.addr,
-            port,
-            backup,
-            u.weight
-        );
+        // addr 可能已经带 scheme（http://10.0.0.14:7863），统一按 target() 展示，
+        // 否则会拼出 `http://http://...` 这种误导性输出
+        let shown = match u.target() {
+            Ok(t) => format!("{}://{}:{}", scheme_str(t.scheme), t.host, t.port),
+            Err(_) => u.addr.clone(),
+        };
+        println!("  上游{}: {}{} weight={}", i + 1, shown, backup, u.weight);
     }
 }
 
@@ -588,6 +614,7 @@ fn cmd_import(path: &str, db: &str, overwrite: bool) -> anyhow::Result<ExitCode>
             action: match r.action {
                 homewaf_config::AclRuleAction::Allow => "allow".to_string(),
                 homewaf_config::AclRuleAction::Deny => "deny".to_string(),
+                homewaf_config::AclRuleAction::Block => "block".to_string(),
             },
             scope: r.scope.clone(),
             expires_at: r.expires_at,

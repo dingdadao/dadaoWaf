@@ -10,7 +10,7 @@ server:
   listen:                       # 明文 HTTP
     - "[::]:80"
     - "0.0.0.0:80"
-  # HTTPS 监听。启用前必须先配置 tls.cert 与 tls.key
+  # HTTPS 监听。文件模式下启用需配置 tls.cert 与 tls.key（或先在证书库导入）
   tls_listen: []
   # tls_listen:
   #   - "[::]:443"
@@ -21,8 +21,10 @@ server:
 tls:
   min_version: "1.2"
   alpn: ["h2", "http/1.1"]
-  # 全局单证书（M0）。多证书 SNI 在 T2 实现。
-  # 启用 tls_listen 时必填，例如：
+  # 全局兜底证书（证书库里没有 default 证书时使用）。
+  # 多证书 SNI 已支持：控制台「证书管理」上传/绑定应用证书后热生效，
+  # 同一 443 端口按 SNI 给不同子域返回各自证书；未命中 SNI 才用这里的兜底。
+  # 只在 YAML 文件模式下必须成填；数据库模式下 tls.cert/key 留空也能启动 HTTPS 监听。
   #   cert: "/etc/homewaf/cert.pem"
   #   key: "/etc/homewaf/key.pem"
   cert: null
@@ -103,6 +105,13 @@ protection:
   sensitive_leak: monitor
 
 acl:
+  # 默认策略：blacklist = 只拦黑名单；whitelist = 只放行白名单+内网，其余全拒。
+  #
+  # 判定顺序固定，第一条命中即返回：
+  #   硬封(block) → 白名单 → 黑名单 → 内网 → 订阅黑名单 → 路由/检测
+  # 硬封排最前，白名单也救不了——用于失陷主机、正在打的攻击源。
+  # 不想天天维护黑名单，就把 mode 改成 whitelist，只写白名单。
+  mode: blacklist
   private_network:
     action: allow               # 内网设备默认放行
     cidrs:
@@ -135,6 +144,20 @@ acl:
       action: deny
       scope: nas
       expires_at: 1790000000    # Unix 秒，到期自动失效
+    # 硬封：路由前直接断开，连主机名都不解析。优先级高于白名单
+    - id: compromised-host
+      cidr: 192.0.2.77/32
+      action: block
+      note: "已失陷主机，白名单也救不了"
+
+  # 外部名单文件：一行一个 CIDR，支持 # / ; 注释与裸 IP。
+  # 适合几万条的封禁表——脚本直接覆盖文件，重载即生效，不用改 YAML。
+  # 相对路径按配置文件所在目录解析（数据库模式按进程工作目录）。
+  rule_files:
+    - path: lists/block.txt
+      action: block
+      enabled: false              # 示例文件不存在，先关掉
+      note: "每日同步的攻击源"
 
 # IP 组订阅
 ip_groups:

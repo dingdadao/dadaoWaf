@@ -1,0 +1,54 @@
+# 一个端口承载多个域名，每个域名去自己的上游
+#
+# 场景：apiproxy.niao.fun 与 apiproxy2.niao.fun 都从 65352 端口进来，
+#       前者回源到 10.0.0.14:7863，后者回源到 10.0.0.14:7862。
+#
+# 关键点：TCP 只有 (IP, 端口)，看不到域名。所以「一个端口多个域名」
+#        不是开多个监听器，而是在同一个监听器上按 Host 分流：
+#          :65352 → Host: apiproxy.niao.fun  → 10.0.0.14:7863
+#          :65352 → Host: apiproxy2.niao.fun → 10.0.0.14:7862
+#        两个域名同属一个应用，共享检测/限流/封禁/日志；
+#        只有回源目标不同，这就是 domain_upstreams。
+#
+# 调试：
+#   homewaf validate configs/domain-upstreams.yaml
+#   homewaf route configs/domain-upstreams.yaml apiproxy.niao.fun /v1/ping --port 65352
+#   homewaf route configs/domain-upstreams.yaml apiproxy2.niao.fun /v1/ping --port 65352
+#
+# 实跑（本机验证）：
+#   homewaf import configs/domain-upstreams.yaml --db /tmp/hw-du.db --overwrite
+#   homewaf serve --db /tmp/hw-du.db --listen 0.0.0.0:65352 --admin-listen 127.0.0.1:19444
+#   curl -H 'Host: apiproxy.niao.fun'  http://127.0.0.1:65352/v1/ping   # → 7863
+#   curl -H 'Host: apiproxy2.niao.fun' http://127.0.0.1:65352/v1/ping   # → 7862
+
+server:
+  listen: ["0.0.0.0:65352"]
+  admin:
+    listen: "127.0.0.1:19444"
+
+storage:
+  path: "/tmp/homewaf-domain-upstreams.db"
+
+applications:
+  - id: apiproxy
+    name: "API 代理"
+    domains:
+      primary: "apiproxy.niao.fun"
+      aliases: ["apiproxy2.niao.fun"]
+    # 应用默认上游：没在 domain_upstreams 里单独列出的域名走这里
+    upstreams:
+      - addr: "http://10.0.0.14:7863"
+    # 域名级上游：同一端口、同一应用内，按 Host 各去各的源站
+    # 优先级：路由专属上游 > 域名级上游 > 应用默认上游
+    domain_upstreams:
+      - domains: ["apiproxy.niao.fun"]
+        upstreams:
+          - addr: "http://10.0.0.14:7863"
+      - domains: ["apiproxy2.niao.fun"]
+        upstreams:
+          - addr: "http://10.0.0.14:7862"
+    # 按路径再细分（可选）：/admin 走另一台，其余按域名走
+    routes:
+      - path: "/health"
+        upstreams:
+          - addr: "http://10.0.0.14:7863"

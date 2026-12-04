@@ -179,6 +179,98 @@ fn wildcard_match(suffix: &str, host: &str) -> bool {
     !label.is_empty() && !label.contains('.')
 }
 
+/// 单个应用内的「域名 → 域名级上游」映射。
+///
+/// 与应用级 [`DomainMatcher`] 同一套优先级：精确 > 通配（后缀越长越优先）> 正则。
+/// 区别是它只在一个应用内部生效——同一个应用里多个域名各自回源到不同源站，
+/// 但共享同一套路由、策略、限流与日志。
+#[derive(Debug, Clone, Default)]
+pub struct DomainUpstreamMatcher {
+    /// 精确域名 → domain_upstreams 下标
+    exact: HashMap<String, usize>,
+    /// 通配后缀（不含 `*.`）→ 下标，按后缀长度降序
+    wildcard: Vec<(String, usize)>,
+    /// 正则 → 下标，按配置顺序
+    regex: Vec<(Regex, usize)>,
+}
+
+impl DomainUpstreamMatcher {
+    /// 为一个应用构建域名级上游索引。`allow_regex` 与全局正则开关一致。
+    pub fn build(
+        app_id: &str,
+        rules: &[homewaf_config::DomainUpstream],
+        allow_regex: bool,
+    ) -> Result<Self, BuildError> {
+        let mut exact = HashMap::new();
+        let mut wildcard = Vec::new();
+        let mut regex = Vec::new();
+
+        for (index, rule) in rules.iter().enumerate() {
+            for domain in &rule.domains {
+                let normalized =
+                    normalize_host(domain).ok_or_else(|| BuildError::InvalidDomain {
+                        app: app_id.to_string(),
+                        domain: domain.clone(),
+                        reason: "不是合法的域名".to_string(),
+                    })?;
+
+                if let Some(suffix) = normalized.strip_prefix("*.") {
+                    wildcard.push((suffix.to_string(), index));
+                } else if let Some(pattern) = normalized.strip_prefix('~') {
+                    if !allow_regex {
+                        return Err(BuildError::RegexNotAllowed {
+                            app: app_id.to_string(),
+                            pattern: pattern.to_string(),
+                        });
+                    }
+                    let re = Regex::new(pattern).map_err(|source| BuildError::InvalidRegex {
+                        app: app_id.to_string(),
+                        pattern: pattern.to_string(),
+                        source,
+                    })?;
+                    regex.push((re, index));
+                } else {
+                    // 同一域名重复写在多条规则里时，保留先出现的（校验层已报错）
+                    exact.entry(normalized).or_insert(index);
+                }
+            }
+        }
+
+        wildcard.sort_by_key(|(suffix, index)| (std::cmp::Reverse(suffix.len()), *index));
+
+        Ok(Self {
+            exact,
+            wildcard,
+            regex,
+        })
+    }
+
+    /// 空索引（应用没配域名级上游）。
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.wildcard.is_empty() && self.regex.is_empty()
+    }
+
+    /// 查找 Host 对应的域名级上游下标。
+    pub fn lookup(&self, host: &str) -> Option<usize> {
+        let host = normalize_host(host)?;
+
+        if let Some(&index) = self.exact.get(&host) {
+            return Some(index);
+        }
+        for (suffix, index) in &self.wildcard {
+            if wildcard_match(suffix, &host) {
+                return Some(*index);
+            }
+        }
+        for (re, index) in &self.regex {
+            if re.is_match(&host) {
+                return Some(*index);
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +295,7 @@ mod tests {
                 max_conns: 128,
                 tls: None,
             }],
+            domain_upstreams: Vec::new(),
             routes: vec![],
             tls: TlsModeConfig::default(),
             policy: Policy::default(),

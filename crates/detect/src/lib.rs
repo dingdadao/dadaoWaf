@@ -77,6 +77,10 @@ impl ScanPolicy {
 #[derive(Debug, Default, Clone)]
 pub struct InspectionInput {
     pub path: String,
+    /// 解码后、dot 消解前的原始路径。`path` 是规范化（路由）视图，已把 `%2e%2e` 消解掉，
+    /// 直接用它做检测会让 `traversal-dotdot` 这类依赖 `..` 字面的规则被绕过；
+    /// 因此把消解前的原始路径一并交给引擎，对两个视图都跑 Path 检测。
+    pub raw_path: Option<String>,
     pub query: Option<String>,
     pub body: Option<String>,
     pub user_agent: Option<String>,
@@ -216,13 +220,20 @@ impl Engine {
 
         let mut findings = Vec::new();
 
-        let targets: [(Target, Option<&str>); 5] = [
+        // Path 检测跑两个视图：规范化路径（转发/路由语义）+ 原始解码路径（消解前）。
+        // 只扫规范化路径会让依赖 `..` 字面的穿越规则被 dot 消解绕过。
+        let mut targets: Vec<(Target, Option<&str>)> = vec![
             (Target::Path, Some(input.path.as_str())),
             (Target::Query, input.query.as_deref()),
             (Target::Body, input.body.as_deref()),
             (Target::UserAgent, input.user_agent.as_deref()),
             (Target::Cookie, input.cookie.as_deref()),
         ];
+        if let Some(raw) = input.raw_path.as_deref() {
+            if raw != input.path {
+                targets.push((Target::Path, Some(raw)));
+            }
+        }
 
         for (target, value) in targets {
             let Some(value) = value else { continue };
@@ -613,6 +624,7 @@ mod tests {
 
         let verdict = engine.inspect(&InspectionInput {
             path: "/".to_string(),
+            raw_path: None,
             query: Some("x=shadow-marker".to_string()),
             body: None,
             user_agent: None,
@@ -632,6 +644,7 @@ mod tests {
 
         let verdict = engine.inspect(&InspectionInput {
             path: "/".to_string(),
+            raw_path: None,
             query: Some("x=shadow-marker".to_string()),
             body: None,
             user_agent: None,

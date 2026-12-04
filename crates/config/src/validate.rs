@@ -3,7 +3,7 @@
 //! 校验分两级：`error` 阻止启动，`warning` 仅提示。
 //! 所有问题都带字段路径，便于定位（如 `applications[0].upstreams[1].port`）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::ValidationError;
 use crate::model::*;
@@ -63,7 +63,7 @@ pub fn validate(config: &Config) -> ValidationReport {
     let mut ctx = Ctx::new();
 
     validate_server(&config.server, &mut ctx);
-    validate_tls(&config.tls, &config.server.tls_listen, &mut ctx);
+    validate_tls(&config.tls, &mut ctx);
     validate_acme(&config.acme, &mut ctx);
     validate_real_ip(&config.real_ip, &mut ctx);
     validate_limits(&config.limits, &mut ctx);
@@ -81,6 +81,7 @@ pub fn validate(config: &Config) -> ValidationReport {
     );
     validate_detect_rules(&config.custom_detect_rules, &mut ctx);
     validate_applications(&config.applications, &mut ctx);
+    validate_shared_listen_ports(&config.applications, &config.server, &mut ctx);
 
     ctx.finish()
 }
@@ -146,7 +147,7 @@ fn is_loopback_listen(addr: &str) -> bool {
 // TLS / ACME
 // ============================================================
 
-fn validate_tls(tls: &TlsConfig, tls_listen: &[String], ctx: &mut Ctx) {
+fn validate_tls(tls: &TlsConfig, ctx: &mut Ctx) {
     if tls.alpn.is_empty() {
         ctx.warn("tls.alpn", "ALPN 列表为空，HTTP/2 将不可用");
     }
@@ -165,7 +166,9 @@ fn validate_tls(tls: &TlsConfig, tls_listen: &[String], ctx: &mut Ctx) {
         );
     }
 
-    // 证书一致性：cert 与 key 必须成对，tls_listen 非空时必须有证书
+    // 证书一致性：cert 与 key 必须成对。
+    // tls_listen 非空但不填 cert/key 不再报错：数据库模式下证书来自证书库（SNI 多证书），
+    // 空库也允许先起监听器再在控制台上传，解析器热生效。文件模式下只会握手失败。
     match (&tls.cert, &tls.key) {
         (Some(cert), Some(key)) => {
             if cert.trim().is_empty() {
@@ -182,14 +185,7 @@ fn validate_tls(tls: &TlsConfig, tls_listen: &[String], ctx: &mut Ctx) {
                 ctx.warn("tls.key", format!("私钥文件 `{key}` 当前不存在"));
             }
         }
-        (None, None) => {
-            if !tls_listen.is_empty() {
-                ctx.error(
-                    "tls.cert",
-                    "配置了 server.tls_listen 但未指定 tls.cert / tls.key，HTTPS 无法启动",
-                );
-            }
-        }
+        (None, None) => {}
         _ => {
             ctx.error(
                 "tls.key",
@@ -520,6 +516,7 @@ fn validate_acl(acl: &AclConfig, apps: &[Application], ctx: &mut Ctx) {
     // 静态规则
     let app_ids: HashSet<&str> = apps.iter().map(|a| a.id.as_str()).collect();
     let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut allow_rules = 0usize;
 
     for (i, rule) in acl.rules.iter().enumerate() {
         let base = format!("acl.rules[{i}]");
@@ -529,6 +526,15 @@ fn validate_acl(acl: &AclConfig, apps: &[Application], ctx: &mut Ctx) {
                 format!("{base}.cidr"),
                 "白名单规则不能是全网段（/0），等于关闭所有防护",
             );
+        }
+        if rule.cidr.prefix_len() == 0 && rule.action == AclRuleAction::Block {
+            ctx.warn(
+                format!("{base}.cidr"),
+                "硬封规则是全网段（/0），所有请求都会被直接断开",
+            );
+        }
+        if rule.action == AclRuleAction::Allow {
+            allow_rules += 1;
         }
 
         if let Some(scope) = &rule.scope {
@@ -555,6 +561,37 @@ fn validate_acl(acl: &AclConfig, apps: &[Application], ctx: &mut Ctx) {
                     "到期时间必须为正数（Unix 秒）",
                 );
             }
+        }
+    }
+
+    // 白名单模式：必须有放行来源，否则除了内网全被挡在外面
+    let private_allows = acl.private_network.action == PrivateNetworkAction::Allow;
+    if acl.mode == AclMode::Whitelist && allow_rules == 0 && !private_allows {
+        ctx.warn(
+            "acl.mode",
+            "白名单模式没有任何白名单规则，且内网未放行：所有请求都会被拒绝",
+        );
+    }
+
+    // 外部名单文件
+    for (i, file) in acl.rule_files.iter().enumerate() {
+        let base = format!("acl.rule_files[{i}]");
+        if file.path.trim().is_empty() {
+            ctx.error(format!("{base}.path"), "名单文件路径不能为空");
+        }
+        if let Some(scope) = &file.scope {
+            if !app_ids.contains(scope.as_str()) {
+                ctx.error(
+                    format!("{base}.scope"),
+                    format!("引用了不存在的应用 `{scope}`"),
+                );
+            }
+        }
+        if file.enabled && file.action == AclRuleAction::Allow {
+            ctx.warn(
+                format!("{base}.action"),
+                "整份外部名单做白名单风险较高：订阅源里混入一条误报就等于放行",
+            );
         }
     }
 }
@@ -970,10 +1007,10 @@ fn validate_custom_rules(
         if rule.name.chars().count() > 64 {
             ctx.error(format!("{base}.name"), "规则名称不能超过 64 个字符");
         }
-        if rule.action > 3 {
+        if rule.action > 4 {
             ctx.error(
                 format!("{base}.action"),
-                "动作只能是 0（放行）/ 1（拦截）/ 2（人机验证）/ 3（仅记录）",
+                "动作只能是 0（放行）/ 1（拦截）/ 2（人机验证）/ 3（仅记录）/ 4（硬封）",
             );
         }
         if rule.pattern.is_empty() || rule.pattern.iter().all(|g| g.is_empty()) {
@@ -1187,6 +1224,8 @@ fn validate_applications(apps: &[Application], ctx: &mut Ctx) {
                 } else {
                     validate_upstreams(&app.upstreams, &format!("{base}.upstreams"), ctx);
                 }
+                // 域名级上游：同一应用内每个域名可以有自己的源站
+                validate_domain_upstreams(app, &base, ctx);
             }
             AccessMode::Static => {
                 if app.static_site.root.trim().is_empty() {
@@ -1256,6 +1295,142 @@ fn validate_applications(apps: &[Application], ctx: &mut Ctx) {
     }
 }
 
+/// 应用声明的自定义端口：port → (是否有应用要 TLS, 是否有应用要明文)。
+///
+/// 运行时 `app_declared_ports()` 按「任一应用要 TLS 就整端口走 TLS」绑定
+/// 动态监听器，所以同一动态端口上 `auto/manual` 与 `off` 混用时，
+/// 声明 `off` 的那个应用永远收不到明文请求——按 Host 分流也救不了，
+/// 因为 TCP 连接先被 TLS 握手吃掉。静态 `server.listen` / `tls_listen`
+/// 端口由启动参数决定，不参与这套推导，跳过。
+///
+/// 多个应用声明同一端口本身是合法的域名 vhost 复用：只校验 TLS 模式一致。
+fn validate_shared_listen_ports(apps: &[Application], server: &ServerConfig, ctx: &mut Ctx) {
+    let static_ports: HashSet<u16> = server
+        .listen
+        .iter()
+        .chain(server.tls_listen.iter())
+        .filter_map(|addr| {
+            addr.rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok())
+        })
+        .collect();
+
+    // port → (has_tls, has_plaintext)
+    let mut modes: BTreeMap<u16, (bool, bool)> = BTreeMap::new();
+    for app in apps.iter().filter(|a| a.enabled) {
+        let needs_tls = !matches!(app.tls.mode, TlsMode::Off);
+        for &port in &app.listen_ports {
+            if static_ports.contains(&port) {
+                continue;
+            }
+            let entry = modes.entry(port).or_default();
+            if needs_tls {
+                entry.0 = true;
+            } else {
+                entry.1 = true;
+            }
+        }
+    }
+
+    let mut warned: HashSet<usize> = HashSet::new();
+    for (port, (has_tls, has_plaintext)) in modes {
+        if !(has_tls && has_plaintext) {
+            continue;
+        }
+        // 字段路径指到写错的那一项；同一应用多个端口冲突时只提示一次
+        for (i, app) in apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.enabled && matches!(a.tls.mode, TlsMode::Off))
+        {
+            if app.listen_ports.contains(&port) && warned.insert(i) {
+                ctx.warn(
+                    format!("applications[{i}].tls.mode"),
+                    format!(
+                        "端口 {port} 上同时存在 HTTPS 与纯 HTTP 应用；动态监听器按端口整体绑定 TLS，\
+                         该应用（tls.mode: off）会收不到明文请求。\
+                         多个域名共用同一端口时请把 tls.mode 设为一致；\
+                         纯 HTTP 应用建议省略 listen_ports，直接用 server.listen 的静态端口"
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// 校验「域名级上游」：`domain_upstreams`。
+///
+/// 允许一个应用内多个域名各自回源（一个端口承载多个 API 域名，各去各的源站）。
+/// 这里只做三件事：
+/// 1. 域名合法且**确实属于该应用**（主域名/别名），否则写了也不生效；
+/// 2. 同一域名不能在多条规则里重复（先出现的生效，重复就是配置错误）；
+/// 3. 上游组非空且地址合法。
+///
+/// 不要求 `domain_upstreams` 覆盖全部域名：没覆盖的域名回落到应用默认上游。
+fn validate_domain_upstreams(app: &Application, base: &str, ctx: &mut Ctx) {
+    if app.domain_upstreams.is_empty() {
+        return;
+    }
+    if app.domain_upstreams.len() > 32 {
+        ctx.error(
+            format!("{base}.domain_upstreams"),
+            "域名级上游最多 32 条规则",
+        );
+    }
+
+    // 该应用名下所有域名（归一化后）
+    let own: HashSet<String> = std::iter::once(&app.domains.primary)
+        .chain(app.domains.aliases.iter())
+        .map(|d| normalize_domain(d))
+        .collect();
+
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (i, rule) in app.domain_upstreams.iter().enumerate() {
+        let rb = format!("{base}.domain_upstreams[{i}]");
+        if rule.domains.is_empty() {
+            ctx.error(format!("{rb}.domains"), "至少要写一个域名");
+        }
+        for (j, domain) in rule.domains.iter().enumerate() {
+            let db = format!("{rb}.domains[{j}]");
+            if let Err(e) = validate_domain(domain) {
+                ctx.error(db, e);
+                continue;
+            }
+            let key = normalize_domain(domain);
+            if let Some(prev) = seen.insert(key.clone(), i) {
+                ctx.error(
+                    db.clone(),
+                    format!("域名 `{domain}` 已在本应用 domain_upstreams[{prev}] 出现过"),
+                );
+            }
+            if !own.contains(&key) {
+                ctx.error(
+                    db,
+                    format!(
+                        "域名 `{domain}` 不在该应用的主域名/别名里，这条域名级上游不会生效；                         请先把它加到 domains.aliases"
+                    ),
+                );
+            }
+        }
+        if rule.upstreams.is_empty() {
+            ctx.warn(
+                format!("{rb}.upstreams"),
+                "上游为空，该域名会回落到应用默认上游",
+            );
+        } else {
+            validate_upstreams(&rule.upstreams, &format!("{rb}.upstreams"), ctx);
+        }
+    }
+
+    // 静态站点/重定向应用不经过上游，写了域名级上游不会生效
+    if !matches!(app.access_mode, AccessMode::Proxy) {
+        ctx.warn(
+            format!("{base}.domain_upstreams"),
+            "当前接入方式不是「反向代理」，域名级上游不会生效",
+        );
+    }
+}
+
 fn register_domain(
     map: &mut HashMap<String, (usize, String)>,
     domain: &str,
@@ -1278,6 +1453,41 @@ fn normalize_domain(d: &str) -> String {
     d.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// 上游地址「像 IP 但不是合法 IP」的判定。
+///
+/// `10.0.0.0.4`（多了一段）、`10.0.0.256`（超范围）这类笔误会被当成主机名，
+/// 解析不报错、连接时才失败，最终表现为「无可用上游 503」——
+/// 排查成本很高。这里在配置层给一条明确的提示。
+///
+/// 只在「全部由数字和点组成」时才判定：`nas.lan`、`api-1.example.com`
+/// 这类真主机名不受影响。
+pub fn looks_like_broken_ip(addr: &str) -> bool {
+    let host = addr.trim();
+    // 去掉 scheme 与端口，只看主机部分
+    let host = host.split_once("://").map(|(_, r)| r).unwrap_or(host);
+    let host = host.trim_end_matches('/');
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        match rest.find(']') {
+            Some(end) => &rest[..end],
+            None => host,
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => host,
+        }
+    };
+
+    if host.is_empty()
+        || !host.chars().all(|c| c.is_ascii_digit() || c == '.')
+        || !host.contains('.')
+    {
+        return false;
+    }
+    // 全是数字和点，却不是合法 IPv4 → 笔误
+    host.parse::<std::net::IpAddr>().is_err()
+}
+
 fn validate_upstreams(upstreams: &[Upstream], base: &str, ctx: &mut Ctx) {
     if upstreams.len() > 16 {
         ctx.error(base, "单个应用的上游最多 16 个");
@@ -1294,6 +1504,17 @@ fn validate_upstreams(upstreams: &[Upstream], base: &str, ctx: &mut Ctx) {
                 }
             }
             Err(e) => ctx.error(format!("{p}.addr"), e),
+        }
+
+        // 像 IP 却不是合法 IP：多半是笔误，连接阶段才炸，这里先提示
+        if looks_like_broken_ip(&u.addr) {
+            ctx.warn(
+                format!("{p}.addr"),
+                format!(
+                    "上游地址 `{}` 看起来像 IP 但格式不对（多段/超范围？），                     请求会因无法连接返回 503",
+                    u.addr
+                ),
+            );
         }
 
         if u.weight == 0 || u.weight > 100 {
@@ -1539,6 +1760,18 @@ mod tests {
     use super::*;
     use crate::units::{Duration, Size};
 
+    fn upstream_on(port: u16) -> Upstream {
+        Upstream {
+            addr: "10.0.0.14".to_string(),
+            port: Some(port),
+            scheme: Scheme::Http,
+            weight: 1,
+            backup: false,
+            max_conns: 128,
+            tls: None,
+        }
+    }
+
     fn app(id: &str, domain: &str) -> Application {
         Application {
             id: id.to_string(),
@@ -1558,6 +1791,7 @@ mod tests {
                 max_conns: 128,
                 tls: None,
             }],
+            domain_upstreams: Vec::new(),
             routes: vec![],
             tls: TlsModeConfig::default(),
             policy: Policy::default(),
@@ -1641,6 +1875,229 @@ mod tests {
         };
         let report = validate(&config);
         assert!(report.has_errors());
+    }
+
+    #[test]
+    fn broken_ip_lookalike_is_detected() {
+        // 真实踩过的坑：域名映射里把 10.0.0.14 写成 10.0.0.0.4，
+        // 解析不报错、连接才失败，最终表现为 503「无可用上游」。
+        assert!(looks_like_broken_ip("10.0.0.0.4"));
+        assert!(looks_like_broken_ip("10.0.0.256"));
+        assert!(looks_like_broken_ip("http://10.0.0.0.4:3065"));
+        assert!(looks_like_broken_ip("10.0.0.0.4:3065"));
+
+        // 合法 IP、真主机名、IPv6 都不应误报
+        assert!(!looks_like_broken_ip("10.0.0.14"));
+        assert!(!looks_like_broken_ip("10.0.0.14:7863"));
+        assert!(!looks_like_broken_ip("http://10.0.0.14:7863"));
+        assert!(!looks_like_broken_ip("nas.lan"));
+        assert!(!looks_like_broken_ip("api-1.example.com"));
+        assert!(!looks_like_broken_ip("[::1]:8080"));
+        assert!(!looks_like_broken_ip("localhost"));
+    }
+
+    #[test]
+    fn broken_upstream_addr_warns_but_does_not_block_load() {
+        // 只能是 warning：库里已经存了坏地址时，硬报错会让整个服务起不来
+        let mut a = app("api", "api.home.lan");
+        a.upstreams = vec![Upstream {
+            addr: "10.0.0.0.4".to_string(),
+            port: Some(3065),
+            scheme: Scheme::Http,
+            weight: 1,
+            backup: false,
+            max_conns: 128,
+            tls: None,
+        }];
+        let config = Config {
+            applications: vec![a],
+            ..Default::default()
+        };
+        let report = validate(&config);
+        assert!(!report.has_errors(), "不能阻断加载: {:?}", report.errors);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("看起来像 IP")),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn domain_upstreams_valid_config_is_clean() {
+        // 用户场景：一个端口承载两个 API 域名，各去各的源站
+        let mut a = app("api", "apiproxy.niao.fun");
+        a.domains.aliases = vec!["apiproxy2.niao.fun".to_string()];
+        a.domain_upstreams = vec![
+            DomainUpstream {
+                domains: vec!["apiproxy.niao.fun".to_string()],
+                upstreams: vec![upstream_on(7863)],
+            },
+            DomainUpstream {
+                domains: vec!["apiproxy2.niao.fun".to_string()],
+                upstreams: vec![upstream_on(7862)],
+            },
+        ];
+        let config = Config {
+            applications: vec![a],
+            ..Default::default()
+        };
+        let report = validate(&config);
+        assert!(!report.has_errors(), "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    #[test]
+    fn domain_upstreams_domain_must_belong_to_app() {
+        let mut a = app("api", "apiproxy.niao.fun");
+        a.domain_upstreams = vec![DomainUpstream {
+            // 没加进 aliases：写了也不生效，必须在校验期报出来
+            domains: vec!["other.niao.fun".to_string()],
+            upstreams: vec![upstream_on(7863)],
+        }];
+        let config = Config {
+            applications: vec![a],
+            ..Default::default()
+        };
+        let report = validate(&config);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.message.contains("不在该应用")),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn domain_upstreams_duplicate_domain_rejected() {
+        let mut a = app("api", "apiproxy.niao.fun");
+        a.domains.aliases = vec!["apiproxy2.niao.fun".to_string()];
+        a.domain_upstreams = vec![
+            DomainUpstream {
+                domains: vec!["apiproxy.niao.fun".to_string()],
+                upstreams: vec![upstream_on(7863)],
+            },
+            DomainUpstream {
+                domains: vec!["apiproxy.niao.fun".to_string()],
+                upstreams: vec![upstream_on(7862)],
+            },
+        ];
+        let config = Config {
+            applications: vec![a],
+            ..Default::default()
+        };
+        let report = validate(&config);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.message.contains("domain_upstreams[0]")),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn domain_upstreams_empty_upstream_warns() {
+        let mut a = app("api", "apiproxy.niao.fun");
+        a.domain_upstreams = vec![DomainUpstream {
+            domains: vec!["apiproxy.niao.fun".to_string()],
+            upstreams: vec![],
+        }];
+        let config = Config {
+            applications: vec![a],
+            ..Default::default()
+        };
+        let report = validate(&config);
+        assert!(!report.has_errors(), "{:?}", report.errors);
+        assert!(
+            report.warnings.iter().any(|w| w.message.contains("回落")),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn same_listen_port_with_same_tls_mode_is_clean() {
+        // 多子域共用一个动态端口：只要 TLS 模式一致，按 Host/SNI 分流即可，
+        // 校验不能把它误报成端口冲突。
+        let mut a = app("a", "a.home.lan");
+        let mut b = app("b", "b.home.lan");
+        a.listen_ports = vec![5667];
+        b.listen_ports = vec![5667];
+        let config = Config {
+            applications: vec![a, b],
+            ..Default::default()
+        };
+        let report = validate(&config);
+        assert!(!report.has_errors(), "{:?}", report.errors);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    #[test]
+    fn mixed_tls_mode_on_same_dynamic_port_warns() {
+        // app_declared_ports 按「任一应用要 TLS 就整端口走 TLS」绑定，
+        // 声明 off 的应用会收不到明文请求，必须给出带字段路径的警告。
+        let mut a = app("a", "a.home.lan");
+        let mut b = app("b", "b.home.lan");
+        a.listen_ports = vec![5667];
+        b.listen_ports = vec![5667];
+        b.tls.mode = TlsMode::Off;
+        let config = Config {
+            applications: vec![a, b],
+            ..Default::default()
+        };
+        let report = validate(&config);
+        assert!(!report.has_errors(), "{:?}", report.errors);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.path == "applications[1].tls.mode" && w.message.contains("5667")),
+            "应提示端口 5667 上 TLS 模式混用: {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn static_listen_port_is_not_checked_for_tls_mixing() {
+        // server.listen 的端口由启动参数决定，应用声明同名端口不参与动态监听器推导
+        let mut a = app("a", "a.home.lan");
+        let mut b = app("b", "b.home.lan");
+        a.listen_ports = vec![80];
+        b.listen_ports = vec![80];
+        b.tls.mode = TlsMode::Off;
+        let config = Config {
+            applications: vec![a, b],
+            ..Default::default()
+        };
+        let report = validate(&config);
+        assert!(
+            !report.warnings.iter().any(|w| w.path.ends_with("tls.mode")),
+            "静态端口不应触发 TLS 混用提示: {:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn tls_listen_without_file_cert_is_allowed() {
+        // 数据库模式的证书来自证书库（按 SNI 选），tls_listen 非空且 tls.cert/key 为空
+        // 是合法状态：监听器先起来，控制台上传证书后热生效。
+        let config = Config {
+            server: ServerConfig {
+                listen: vec![],
+                tls_listen: vec!["0.0.0.0:443".to_string()],
+                ..Default::default()
+            },
+            applications: vec![app("a", "a.home.lan")],
+            ..Default::default()
+        };
+        let report = validate(&config);
+        assert!(!report.has_errors(), "{:?}", report.errors);
     }
 
     #[test]

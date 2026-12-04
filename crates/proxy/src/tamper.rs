@@ -365,6 +365,7 @@ mod tests {
             },
             listen_ports: vec![],
             upstreams: vec![],
+            domain_upstreams: Vec::new(),
             routes: vec![],
             tls: Default::default(),
             policy: Default::default(),

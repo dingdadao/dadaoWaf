@@ -787,6 +787,44 @@ impl Store {
         })
     }
 
+    /// 按 id 取单条完整事件（含 headers 快照）。事件详情按需加载时用——
+    /// 列表查询不返回 headers，只有点进详情才拉这一条，避免列表传输被大字段拖垮。
+    pub fn get_event_by_id(&self, id: i64) -> Result<Option<Event>, StoreError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, ts, kind, client_ip, app, host, path, rules, score, action,
+                       request_id, method, query, ua, rule_names, risk_tags, headers
+                FROM events
+                WHERE id = ?1
+                "#,
+            )?;
+            let mut rows = stmt.query(params![id])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(Event {
+                    id: row.get(0)?,
+                    ts: row.get(1)?,
+                    kind: EventKind::parse_kind(&row.get::<_, String>(2)?),
+                    client_ip: row.get(3)?,
+                    app: row.get(4)?,
+                    host: row.get(5)?,
+                    path: row.get(6)?,
+                    rules: row.get(7)?,
+                    score: row.get(8)?,
+                    action: row.get(9)?,
+                    request_id: row.get(10)?,
+                    method: row.get(11)?,
+                    query: row.get(12)?,
+                    user_agent: row.get(13)?,
+                    rule_names: row.get(14)?,
+                    risk_tags: row.get(15)?,
+                    headers: row.get(16)?,
+                })),
+                None => Ok(None),
+            }
+        })
+    }
+
     /// 按小时聚合事件量，返回 `(小时起点, 总数, 拦截数)`，只含 `since` 之后。
     pub fn hourly_event_counts(&self, since: i64) -> Result<Vec<(i64, usize, usize)>, StoreError> {
         self.with_conn(|conn| {
@@ -1651,6 +1689,25 @@ mod tests {
         assert_eq!(events[0].risk_tags, "fingerprint_forged,challenge_failed");
         assert_eq!(events[0].host, "nas.home.lan");
         assert_eq!(events[0].headers, "host: nas.home.lan\ncookie: a=1\n");
+    }
+
+    #[test]
+    fn get_event_by_id_returns_full_including_headers() {
+        let s = store();
+        let id = s
+            .insert_event(
+                &Event::new(NOW, EventKind::Detect, "203.0.113.9")
+                    .with_headers("host: nas.home.lan\ncookie: a=1\n"),
+            )
+            .unwrap();
+
+        // 详情按需加载：必须拿到含完整 headers 的单条
+        let e = s.get_event_by_id(id).unwrap().expect("应按 id 取到");
+        assert_eq!(e.id, id);
+        assert_eq!(e.headers, "host: nas.home.lan\ncookie: a=1\n");
+
+        // 不存在的 id 返回 None，不是错误
+        assert!(s.get_event_by_id(id + 999).unwrap().is_none());
     }
 
     #[test]

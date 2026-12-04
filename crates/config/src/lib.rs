@@ -23,7 +23,7 @@ use std::path::Path;
 pub use error::{ConfigError, Severity, ValidationError};
 pub use model::*;
 pub use units::{Duration, Size};
-pub use validate::{regex_test, validate, validate_domain, ValidationReport};
+pub use validate::{looks_like_broken_ip, regex_test, validate, validate_domain, ValidationReport};
 
 impl Config {
     /// 校验自身，返回报告（含 warning）。
@@ -174,6 +174,71 @@ limits:
             config.limits.max_body_size.as_bytes(),
             2u64 * 1024 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn acl_mode_and_block_action_parse() {
+        let cfg = format!(
+            r#"
+acl:
+  mode: whitelist
+  rules:
+    - id: kill-switch
+      cidr: 203.0.113.0/24
+      action: block
+    - id: allow-office
+      cidr: 203.0.113.9/32
+      action: allow
+{MINIMAL}"#
+        );
+        let config = from_str(&cfg).unwrap();
+        assert_eq!(config.acl.mode, AclMode::Whitelist);
+        assert_eq!(config.acl.rules[0].action, AclRuleAction::Block);
+        assert_eq!(config.acl.rules[1].action, AclRuleAction::Allow);
+        // 默认仍是黑名单模式，老配置行为不变
+        let default = from_str(MINIMAL).unwrap();
+        assert_eq!(default.acl.mode, AclMode::Blacklist);
+    }
+
+    #[test]
+    fn acl_rule_files_parse_and_validate() {
+        let cfg = format!(
+            r#"
+acl:
+  rule_files:
+    - path: lists/block.txt
+      action: block
+      note: 每日同步的攻击源
+    - path: lists/allow.txt
+      action: allow
+      scope: nas
+{MINIMAL}"#
+        );
+        let config = from_str(&cfg).unwrap();
+        assert_eq!(config.acl.rule_files.len(), 2);
+        assert_eq!(config.acl.rule_files[0].action, AclRuleAction::Block);
+        assert_eq!(config.acl.rule_files[0].format, FeedFormat::Auto);
+        assert_eq!(config.acl.rule_files[1].scope.as_deref(), Some("nas"));
+
+        let (_, warnings) = from_str_with_warnings(&cfg).unwrap();
+        // 整份文件做白名单风险高，应给警告
+        assert!(warnings
+            .iter()
+            .any(|w| w.path.contains("acl.rule_files[1].action")));
+    }
+
+    #[test]
+    fn whitelist_mode_without_allow_rules_warns() {
+        let cfg = format!(
+            r#"
+acl:
+  mode: whitelist
+  private_network:
+    action: normal
+{MINIMAL}"#
+        );
+        let (_, warnings) = from_str_with_warnings(&cfg).unwrap();
+        assert!(warnings.iter().any(|w| w.path == "acl.mode"));
     }
 
     #[test]

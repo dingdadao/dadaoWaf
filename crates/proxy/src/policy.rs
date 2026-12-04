@@ -360,6 +360,7 @@ mod tests {
             },
             listen_ports: Vec::new(),
             upstreams: vec![upstream()],
+            domain_upstreams: Vec::new(),
             routes,
             tls: TlsModeConfig::default(),
             policy,

@@ -4,906 +4,1172 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>HomeWAF 控制台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%23000'/%3E%3Ctext x='16' y='22' font-family='Helvetica,Arial' font-size='17' font-weight='500' fill='%23fff' text-anchor='middle'%3EW%3C/text%3E%3C/svg%3E">
 <style>
-  :root {
-    --bg: #181818;
-    --card: #232323;
-    --border: #353535;
-    --text: #e6e6e6;
-    --muted: #8b9097;
-    --accent: #f1d6bf;
-    --accent-soft: rgba(241,214,191,.12);
-    --danger: #ef7a7a;
-    --ok: #66d9a8;
-    --warn: #e3b341;
-    --sidebar: #141414;
-  }
-  * { box-sizing: border-box; }
-  html, body { height: 100%; }
-  body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
-    font-size: 14px; line-height: 1.6;
-  }
+/* ============================================================================
+   HomeWAF 控制台设计系统 · “Shopify 编辑体”主题
+   ----------------------------------------------------------------------------
+   视觉规范来自 DESIGN-shopify.md，遵守它的两条画布轨道：
 
-  /* ---------- 布局 ---------- */
-  .app { display: flex; height: 100vh; overflow: hidden; }
+   · 事务轨（浅）：控制台主体。canvas-cream #fbfbf5 画布 + canvas-light #ffffff
+     卡片 + 黑色 ink 文字 + hairline #e4e4e7 描边；主按钮是黑色实心药丸，
+     次级按钮是白底黑描边药丸；aloe #c1fbd4 / pistachio #d4f9e0 只做「重点」
+     与「成功」的填充，从不用于文字。
+   · 电影轨（深）：登录页与防护大屏。canvas-night #000 画布 + 展示级细字重
+     （330/300）+ 白描边药丸；这里不出现 aloe / pistachio。
 
-  .sidebar {
-    width: 196px; flex-shrink: 0; background: var(--sidebar); color: #a9a9a6;
-    display: flex; flex-direction: column; padding: 0;
-  }
-  .brand {
-    padding: 18px 20px 14px; font-size: 15px; font-weight: 600; color: #fff;
-    letter-spacing: 0.02em; border-bottom: 1px solid #262626;
-  }
-  .brand small { display: block; font-size: 11px; font-weight: 400; color: #6f6f6c; margin-top: 2px; }
-  .nav { padding: 8px 0; flex: 1; overflow-y: auto; }
-  .nav a {
-    display: block; padding: 8px 20px; font-size: 13px; color: #a9a9a6;
-    text-decoration: none; cursor: pointer; border-left: 2px solid transparent;
-  }
-  .nav a:hover { background: #232323; color: #e6e6e6; }
-  .nav a.active { background: #232323; color: #fff; border-left-color: #f1d6bf; }
-  .nav .badge {
-    float: right; font-size: 11px; background: #2a2a2a; color: #a9a9a6;
-    padding: 0 6px; border-radius: 8px; margin-top: 3px;
-  }
-  .nav .badge.alert { background: #3a1d22; color: #f0a0a0; }
+   其它约定（照抄规范）：
+   - 按钮形状只有药丸（9999px），不存在圆角矩形按钮。
+   - 展示级字重必须细：标题走 --font-display 300/330，正文走 Inter 400/500。
+   - 全局 font-feature-settings: "ss03"。
+   - 浅色卡片用「多层微阴影」做纸感（规范 Level 3 的弱化版，10% → 3%），
+     深色卡片只留一条顶部内高光，不加投影。
 
-  main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+   语义色（危险/警告/成功）是规范里没有的补充：监控台必须有红黄绿，
+   所以只在语义位置使用，并归到独立的 --danger/--warn/--ok 组里，
+   不参与品牌配色。
+   ========================================================================== */
 
-  .topbar {
-    height: 52px; flex-shrink: 0; background: var(--card);
-    border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 0 24px;
-  }
-  .topbar h1 { font-size: 15px; margin: 0; font-weight: 600; }
-  .topbar .meta { display: flex; gap: 18px; font-size: 12px; color: var(--muted); }
-  .topbar .meta b { color: var(--text); font-weight: 500; }
+:root {
+  color-scheme: light;
 
-  .content { flex: 1; overflow-y: auto; padding: 20px 24px 40px; }
+  /* ---------- 品牌色板 ---------- */
+  --ink: #000000;
+  --on-ink: #ffffff;
+  --paper: #fbfbf5;              /* canvas-cream：控制台画布 */
+  --paper-soft: #f5f4ec;         /* cream 的加深一档，做 hover / 内嵌块 */
+  --white: #ffffff;              /* canvas-light：卡片 */
+  --hairline: #e4e4e7;           /* hairline-light */
+  --hairline-soft: #eeeef0;
+  --shade-30: #d4d4d8;
+  --shade-40: #a1a1aa;
+  --shade-50: #71717a;
+  --shade-60: #52525b;
+  --shade-70: #3f3f46;
+  --aloe: #c1fbd4;               /* aloe-10：重点填充 */
+  --aloe-deep: #1f6b4c;          /* 绿系文字（成功） */
+  --pistachio: #d4f9e0;          /* pistachio-10：柔和带色 */
+  --link-cool-1: #9dabad;
+  --link-cool-2: #9797a2;
+  --link-cool-3: #bdbdca;
+  --link-mint: #99b3ad;
+  --night: #000000;              /* canvas-night */
+  --night-elevated: #0a0a0a;     /* canvas-night-elevated */
+  --night-hairline: #1e2c31;     /* hairline-dark / surface-elevated-dark */
 
-  .page { display: none; }
-  .page.active { display: block; }
+  /* ---------- 语义色（规范外补充） ---------- */
+  --danger: #992e19;
+  --danger-soft: #f7e6e1;
+  --danger-line: #e3c0b7;
+  --warn: #7a5b12;
+  --warn-soft: #f8f0d7;
+  --warn-line: #e7d7a6;
+  --ok: #1f6b4c;
+  --ok-soft: #e6f6ec;
+  --ok-line: #b9e3c9;
+  --ember: #b3492f;              /* 图表「拦截」系列 */
 
-  /* ---------- 通用 ---------- */
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }
-  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
-  .stat .label { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
-  .stat .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
-  .stat.danger .value { color: var(--danger); }
-  .stat.ok .value { color: var(--ok); }
+  /* ---------- 字体 ---------- */
+  --font-display: "Inter Display", "Helvetica Neue", Helvetica, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  section.card {
-    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
-    margin-bottom: 16px; overflow: hidden;
-  }
-  section.card > header {
-    padding: 12px 16px; border-bottom: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  }
-  section.card > header h2 { font-size: 14px; margin: 0; font-weight: 600; }
+  /* ---------- 圆角 ---------- */
+  --r-xs: 4px; --r-sm: 5px; --r-md: 8px; --r-lg: 12px; --r-xl: 20px; --r-pill: 9999px;
 
-  table { width: 100%; border-collapse: collapse; }
-  th, td { padding: 9px 16px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { font-weight: 500; color: var(--muted); font-size: 12px; background: #1f1f1f; }
-  tr:last-child td { border-bottom: none; }
-  code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+  /* ---------- 间距（8px 基准） ---------- */
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px; --sp-6: 32px;
+  --ctrl-h: 36px; --ctrl-h-sm: 30px;
+  --ease: cubic-bezier(.22,.61,.36,1);
+  --dur: 160ms;
 
-  .tag { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 12px; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
-  .tag.deny, .tag.block { background: rgba(239,122,122,.14); color: var(--danger); }
-  .tag.allow { background: rgba(102,217,168,.14); color: var(--ok); }
-  .tag.log, .tag.observe { background: rgba(227,179,65,.14); color: var(--warn); }
+  /* ---------- 阴影（Level 3 弱化版） ---------- */
+  --shadow-paper: 0 8px 8px rgba(0,0,0,.02), 0 4px 4px rgba(0,0,0,.02), 0 2px 2px rgba(0,0,0,.02), 0 0 0 1px rgba(0,0,0,.03);
+  --shadow-lift: 0 12px 24px -14px rgba(0,0,0,.22), 0 2px 6px rgba(0,0,0,.04);
+  --shadow-modal: 0 25px 50px -12px rgba(0,0,0,.25);
 
-  button {
-    font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 6px;
-    border: 1px solid var(--border); background: var(--card); color: var(--text); cursor: pointer;
-  }
-  button:hover { background: #2a2a2a; }
-  button:disabled { opacity: 0.5; cursor: default; }
-  button.danger { color: var(--danger); border-color: #5a2a2a; }
-  button.primary { background: var(--accent); color: #1a1a1a; border-color: var(--accent); font-weight: 600; }
-  button.primary:hover { background: #e8c9ae; }
+  /* ---------- 兼容别名（旧 CSS / 内联样式 / JS 仍在引用） ---------- */
+  --bg: var(--paper);
+  --card: var(--white);
+  --card-2: var(--paper-soft);
+  --border: var(--hairline);
+  --border-soft: var(--hairline-soft);
+  --border-strong: var(--danger-line);
+  --text: var(--ink);
+  --muted: var(--shade-60);
+  --accent: var(--ink);
+  --accent-soft: var(--aloe);
+  --surface: var(--paper-soft);
+  --surface-2: var(--paper-soft);
+  --surface-3: var(--hairline);
+  --sidebar: var(--white);
+  --radius: var(--r-lg);
+  --s-bg: var(--paper); --s-card: var(--white); --s-border: var(--hairline);
+  --s-text: var(--ink); --s-muted: var(--shade-50); --s-accent: var(--ink);
+  --s-green: var(--ok); --s-red: var(--ember); --s-amber: var(--warn); --s-purple: var(--shade-60);
+  --s-line: var(--hairline);
+}
 
-  /* 空态占位：最小高度 + 居中，避免空数据时容器塌陷导致卡片高度不齐 */
-  .empty {
-    padding: 28px 16px; color: var(--muted); text-align: center; font-size: 13px;
-    min-height: 96px; box-sizing: border-box;
-    display: flex; align-items: center; justify-content: center;
-  }
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+html { -webkit-text-size-adjust: 100%; }
 
-  form { padding: 16px; display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); align-items: end; border-bottom: 1px solid var(--border); }
-  form .wide { grid-column: 1 / -1; }
-  form .hint { grid-column: 1 / -1; font-size: 12px; color: var(--muted); margin-top: -4px; }
-  input, select, textarea {
-    font: inherit; font-size: 13px; padding: 6px 10px; border-radius: 6px;
-    border: 1px solid var(--border); background: #fff; color: var(--text); width: 100%;
-  }
-  textarea { resize: vertical; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
-  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  line-height: 1.55;
+  font-weight: 400;
+  font-feature-settings: "ss03";
+  -webkit-font-smoothing: antialiased;
+}
 
-  .msg { padding: 10px 16px; font-size: 13px; display: none; margin-bottom: 16px; border-radius: 8px; }
-  .msg.show { display: block; }
-  .msg.error { background: rgba(239,122,122,.14); color: var(--danger); border: 1px solid #5a2a2a; }
-  .msg.ok { background: rgba(102,217,168,.14); color: var(--ok); border: 1px solid #2f5a47; }
+/* 展示级：细字重 + 正字距，规范签名 */
+h1, h2, h3, .display {
+  font-family: var(--font-display);
+  font-weight: 330;
+  letter-spacing: .012em;
+}
 
-  .filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .filters select, .filters input { width: auto; min-width: 110px; padding: 4px 8px; font-size: 12px; }
+a { color: inherit; }
+code, kbd, samp, pre { font-family: var(--font-mono); font-size: 12px; }
 
-  .pager {
-    display: flex; gap: 12px; align-items: center; justify-content: center;
-    padding: 12px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border);
-  }
-  .pager:empty { display: none; }
+/* ============================ 骨架 ============================ */
+.app { display: flex; height: 100vh; overflow: hidden; background: var(--paper); }
 
-  .fieldset { padding: 16px; display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); border-bottom: 1px solid var(--border); }
-  .fieldset:last-child { border-bottom: none; }
-  .fieldset h3 { grid-column: 1 / -1; font-size: 13px; margin: 0; color: var(--muted); font-weight: 500; }
-  .fieldset .row { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; font-size: 13px; }
-  .fieldset .row input { width: auto; }
-  .fieldset .wide { grid-column: 1 / -1; }
-  .fieldset .hint { grid-column: 1 / -1; font-size: 12px; color: var(--muted); margin-top: -6px; }
+.sidebar {
+  width: 236px; flex-shrink: 0;
+  background: var(--white);
+  border-right: 1px solid var(--hairline);
+  display: flex; flex-direction: column; padding: 0;
+}
+.brand {
+  display: flex; align-items: center; gap: 10px;
+  padding: 20px 20px 18px;
+  border-bottom: 1px solid var(--hairline);
+}
+.brand-mark {
+  width: 30px; height: 30px; flex: none;
+  display: grid; place-items: center;
+  background: var(--ink); color: var(--on-ink);
+  border-radius: var(--r-pill);
+  font-family: var(--font-display);
+  font-size: 15px; font-weight: 500; letter-spacing: 0;
+}
+.brand-text { font-size: 15px; font-weight: 500; letter-spacing: .01em; line-height: 1.2; }
+.brand-text small {
+  display: block; margin-top: 3px;
+  font-size: 10.5px; font-weight: 400; letter-spacing: .06em;
+  color: var(--shade-60);
+}
 
-  /* ---------- 日志页 ---------- */
-  .logtable { font-size: 12.5px; }
-  .logtable th { padding: 8px 12px; }
-  .logtable td { padding: 7px 12px; white-space: nowrap; }
-  .logtable tbody tr { cursor: pointer; }
-  .logtable tbody tr:hover { background: #1f1f1f; }
-  .logtable .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
-  .logtable .path { max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
-  .logtable .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .logtable .req { color: #b08ad0; }
-  .logtable .muted { color: var(--muted); }
+.nav { padding: 10px 0 24px; flex: 1; overflow-y: auto; }
+.nav-group { padding: 2px 0 6px; }
+.nav-title {
+  padding: 14px 24px 6px;
+  font-size: 10px; font-weight: 500;
+  letter-spacing: .16em; text-transform: uppercase;
+  color: var(--shade-60);
+}
+.nav a {
+  display: block; position: relative;
+  margin: 1px 12px; padding: 8px 12px;
+  border-radius: var(--r-pill);
+  color: var(--shade-60); font-size: 13px; text-decoration: none;
+  cursor: pointer; user-select: none;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.nav a:hover { background: var(--paper-soft); color: var(--ink); }
+.nav a.active { background: var(--ink); color: var(--on-ink); font-weight: 500; }
+.nav .badge {
+  float: right; margin-top: 1px; padding: 0 7px;
+  min-width: 18px; text-align: center;
+  border-radius: var(--r-pill);
+  background: var(--paper-soft); color: var(--shade-60);
+  font-size: 10.5px; font-weight: 500; line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+}
+.nav a.active .badge { background: rgba(255,255,255,.18); color: #fff; }
+.nav .badge.alert { background: var(--danger-soft); color: var(--danger); }
 
-  .status {
-    display: inline-block; min-width: 38px; text-align: center;
-    padding: 1px 6px; border-radius: 4px; font-size: 12px; font-weight: 500;
-    font-variant-numeric: tabular-nums;
-  }
-  .status.st-2 { background: rgba(102,217,168,.14); color: var(--ok); }
-  .status.st-3 { background: rgba(241,214,191,.12); color: var(--accent); }
-  .status.st-4 { background: rgba(227,179,65,.14); color: var(--warn); }
-  .status.st-5 { background: rgba(239,122,122,.14); color: var(--danger); }
+main { flex: 1; display: flex; flex-direction: column; overflow: hidden; min-width: 0; }
 
-  .rawrow td {
-    background: #1f1f1f; padding: 0 !important;
-    border-bottom: 1px solid var(--border);
-  }
-  .rawrow pre {
-    margin: 0; padding: 10px 14px; font-size: 11.5px; line-height: 1.6;
-    font-family: ui-monospace, "SF Mono", Menlo, monospace;
-    color: #a8a8a5; white-space: pre-wrap; word-break: break-all;
-  }
-  .rawrow.hidden { display: none; }
+.topbar {
+  height: 64px; flex-shrink: 0;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 0 28px;
+  background: rgba(251,251,245,.86);
+  backdrop-filter: saturate(140%) blur(14px);
+  border-bottom: 1px solid var(--hairline);
+  position: sticky; top: 0; z-index: 10;
+}
+.topbar h1 {
+  font-size: 20px; margin: 0;
+  font-weight: 330; letter-spacing: .02em;
+}
+.topbar .meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 12px; }
+.topbar .meta span {
+  padding: 4px 11px; border-radius: var(--r-pill);
+  border: 1px solid var(--hairline); background: var(--white);
+  color: var(--shade-60); font-size: 11.5px; white-space: nowrap;
+}
+.topbar .meta b { color: var(--ink); font-weight: 550; font-variant-numeric: tabular-nums; }
+.topbar .meta button {
+  height: 28px; padding: 0 14px; font-size: 11.5px;
+  background: transparent; border: 1px solid var(--ink); border-radius: var(--r-pill); color: var(--ink);
+}
+.topbar .meta button:hover { background: var(--ink); color: var(--on-ink); }
 
-  /* ---------- 概览图表 ---------- */
-  .cols { display: grid; grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); gap: 16px; }
-  @media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
-  .trend { display: flex; align-items: flex-end; gap: 3px; height: 150px; padding: 16px 16px 8px; }
-  .trend .col { flex: 1; height: 100%; display: flex; align-items: flex-end; position: relative; }
-  .trend .bar { width: 100%; background: #6f6257; border-radius: 2px 2px 0 0; min-height: 0; position: relative; }
-  .trend .bar .blocked { position: absolute; left: 0; right: 0; bottom: 0; background: #ef7a7a; border-radius: 2px 2px 0 0; }
-  .trend .col:hover .bar { background: var(--accent); }
-  .trend-axis { display: flex; justify-content: space-between; padding: 0 16px 12px; font-size: 11px; color: var(--muted); }
-  .catlist { padding: 8px 16px 16px; display: grid; gap: 9px; }
-  .catrow { display: grid; grid-template-columns: 90px 1fr 46px; gap: 10px; align-items: center; font-size: 12px; }
-  .catrow .name { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .catrow .track { height: 7px; background: #2a2a2a; border-radius: 4px; overflow: hidden; }
-  .catrow .fill { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
-  .catrow .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .legend { font-size: 11px; color: var(--muted); display: flex; gap: 14px; align-items: center; }
-  .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
+.content { flex: 1; overflow-y: auto; padding: 24px 28px 64px; }
+.content > * { max-width: 1700px; }
 
-  /* ---------- 统计报表（深色） ---------- */
-  .stats-wrap {
-    --s-bg: #181818;
-    --s-card: #232323;
-    --s-border: #353535;
-    --s-text: #e6e6e6;
-    --s-muted: #8b9097;
-    --s-accent: #f1d6bf;
-    --s-green: #66d9a8;
-    --s-red: #ef7a7a;
-    --s-amber: #e3b341;
-    --s-purple: #a371f7;
-    background: var(--s-bg); color: var(--s-text);
-    border: 1px solid #2b2b2b; border-radius: 12px;
-    padding: 16px 18px 22px; min-height: calc(100vh - 132px);
-  }
-  .stats-head {
-    display: flex; justify-content: space-between; align-items: center; gap: 12px;
-    flex-wrap: wrap; border-bottom: 1px solid var(--s-border);
-    padding-bottom: 10px; margin-bottom: 14px;
-  }
-  .stats-tabs { display: flex; gap: 6px; }
-  .stats-tabs a {
-    padding: 6px 14px; font-size: 13px; color: var(--s-muted); border-radius: 7px;
-    cursor: pointer; border: 1px solid transparent; user-select: none;
-  }
-  .stats-tabs a:hover { color: var(--s-text); background: #232323; }
-  .stats-tabs a.active {
-    color: #fff; background: #2a2a2a; border-color: #3a3a3a;
-    box-shadow: inset 0 -2px 0 var(--s-accent);
-  }
-  .stats-filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .stats-wrap select, .stats-wrap input {
-    width: auto; background: #1f1f1f; border-color: var(--s-border);
-    color: var(--s-text); font-size: 12px; padding: 5px 9px;
-  }
-  .stats-wrap button {
-    background: #232323; border-color: var(--s-border); color: var(--s-text);
-    font-size: 12px; padding: 5px 12px;
-  }
-  .stats-wrap button:hover { background: #2a2a2a; }
-  .stats-wrap button.primary { background: var(--s-accent); border-color: var(--s-accent); color: #1a1a1a; font-weight: 600; }
-  .stats-wrap button.primary:hover { background: #e8c9ae; }
-  .stats-panel { display: none; }
-  .stats-panel.active { display: block; }
+.page { display: none; }
+.page.active { display: block; animation: page-in 180ms var(--ease); }
+@keyframes page-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .page.active { animation: none; }
+  * { transition-duration: 1ms !important; }
+}
 
-  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 14px; }
-  .kpi {
-    background: linear-gradient(160deg, #232323 0%, #1f1f1f 100%);
-    border: 1px solid var(--s-border); border-radius: 10px; padding: 12px 14px;
-    position: relative; overflow: hidden;
-  }
-  .kpi::after {
-    content: ''; position: absolute; right: -18px; top: -18px; width: 56px; height: 56px;
-    border-radius: 50%; background: radial-gradient(circle, rgba(241,214,191,.16), transparent 70%);
-  }
-  .kpi .kpi-label { font-size: 12px; color: var(--s-muted); margin-bottom: 6px; }
-  .kpi .kpi-value { font-size: 25px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.15; }
-  .kpi .kpi-sub { font-size: 11px; color: var(--s-muted); margin-top: 4px; min-height: 16px; }
-  .kpi.hot .kpi-value { color: var(--s-red); }
-  .kpi.ok .kpi-value { color: var(--s-green); }
-  .kpi.acc .kpi-value { color: var(--s-accent); }
+/* ============================ 卡片 ============================ */
+section.card, .dcard {
+  background: var(--white);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-paper);
+  overflow: hidden;
+  min-width: 0;
+}
+section.card { margin-bottom: var(--sp-4); }
+section.card > header, .dcard > header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--hairline);
+  flex-wrap: wrap;
+}
+section.card > header h2, .dcard > header h2 {
+  font-size: 14px; margin: 0; font-weight: 500;
+  font-family: var(--font-ui); letter-spacing: .01em;
+}
+.dcard > header .muted, .dcard > header .sub { font-size: 11.5px; color: var(--shade-60); }
 
-  .dcard { background: var(--s-card); border: 1px solid var(--s-border); border-radius: 10px; overflow: hidden; min-width: 0; }
-  .dcard > header {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 10px 14px; border-bottom: 1px solid var(--s-border);
-  }
-  .dcard > header h2 { font-size: 13px; margin: 0; font-weight: 600; color: var(--s-text); }
-  .dcard > header .muted { font-size: 11px; color: var(--s-muted); }
-  /* 空态占位：给最小高度并垂直居中，避免数据为空时卡片塌成一行字、
-     同排卡片高度不齐。min-height 与下方 .chart 的绘图区保持同一量级。 */
-  .dcard .empty {
-    color: var(--s-muted); font-size: 12px; padding: 24px 14px; text-align: center;
-    min-height: 120px; box-sizing: border-box;
-    display: flex; align-items: center; justify-content: center;
-  }
+.empty {
+  padding: 32px 16px; color: var(--shade-60); text-align: center;
+  font-size: 12.5px; min-height: 96px;
+  display: flex; align-items: center; justify-content: center;
+}
 
-  .stats-cols { display: grid; gap: 12px; margin-bottom: 12px; }
-  .stats-cols.two { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
-  .stats-cols.three { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
-  .stats-cols.wide-left, .stats-cols.maprow { grid-template-columns: minmax(0, 2.1fr) minmax(220px, 1fr); }
-  .stats-cols.report-cols { grid-template-columns: 268px minmax(0, 1fr); }
-  @media (max-width: 1040px) {
-    .stats-cols.wide-left, .stats-cols.maprow, .stats-cols.report-cols { grid-template-columns: 1fr; }
-  }
+/* ============================ 表格 ============================ */
+table { width: 100%; border-collapse: collapse; }
+th, td {
+  padding: 10px 20px; text-align: left;
+  border-bottom: 1px solid var(--hairline-soft);
+  vertical-align: top;
+}
+th {
+  padding: 9px 20px;
+  font-size: 10.5px; font-weight: 500; letter-spacing: .1em; text-transform: uppercase;
+  color: var(--shade-60); background: transparent;
+  border-bottom: 1px solid var(--hairline);
+  white-space: nowrap;
+}
+td { font-size: 13px; color: var(--ink); }
+tbody tr { transition: background var(--dur) var(--ease); }
+tbody tr:hover td { background: var(--paper-soft); }
+tr:last-child td { border-bottom: none; }
+code { color: var(--ink); background: var(--paper-soft); padding: 1px 5px; border-radius: var(--r-xs); }
+td code, th code { background: transparent; padding: 0; }
 
-  /* min-height 与 lineChart 的绘图高度（H=220）对齐：
-     没数据时容器不塌陷，空态文字也居中，同排卡片高度才整齐 */
-  .chart { padding: 8px 6px 4px; min-height: 236px; box-sizing: border-box; display: grid; place-items: center; }
-  .chart-svg { display: block; width: 100%; }
-  .chart-svg .grid { stroke: #353535; stroke-width: 1; stroke-dasharray: 3 4; }
-  .chart-svg .axis { fill: #8b9097; font-size: 10px; }
-  .chart-legend { display: flex; gap: 14px; font-size: 11px; color: var(--s-muted); }
-  .chart-legend i { display: inline-block; width: 9px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+/* ============================ 按钮（只有药丸） ============================ */
+button {
+  font: inherit; font-size: 12.5px;
+  height: var(--ctrl-h); padding: 0 18px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--ink);
+  background: var(--white);
+  color: var(--ink);
+  cursor: pointer; white-space: nowrap;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease),
+              border-color var(--dur) var(--ease), opacity var(--dur) var(--ease);
+}
+button:hover { background: var(--ink); color: var(--on-ink); }
+button:active { transform: translateY(.5px); }
+button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+button:disabled { opacity: .38; cursor: default; }
+button:disabled:hover { background: var(--white); color: var(--ink); }
+button.primary { background: var(--ink); color: var(--on-ink); border-color: var(--ink); font-weight: 500; }
+button.primary:hover { background: var(--shade-70); border-color: var(--shade-70); color: var(--on-ink); }
+button.danger { background: var(--white); color: var(--danger); border-color: var(--danger-line); }
+button.danger:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
+button.sm { height: var(--ctrl-h-sm); padding: 0 12px; font-size: 11.5px; }
 
-  .seg { display: inline-flex; gap: 2px; background: #1f1f1f; border: 1px solid var(--s-border); border-radius: 7px; padding: 2px; }
-  .stats-wrap .seg button { border: none; background: transparent; padding: 3px 10px; border-radius: 5px; color: var(--s-muted); }
-  .stats-wrap .seg button.on { background: #2f2f2f; color: #fff; }
-  .screen-shell .seg button { border: none; background: transparent; padding: 3px 10px; border-radius: 5px; color: var(--sc-muted); font-size: 12px; }
-  .screen-shell .seg button.on { background: #2f2a26; color: #fff; }
+/* 规范里的 featured CTA：aloe 药丸（只出现在浅色轨） */
+#stats-screen-btn {
+  background: var(--aloe); color: var(--ink); border-color: var(--aloe); font-weight: 500;
+}
+#stats-screen-btn:hover { background: #a9f5c3; color: var(--ink); border-color: #a9f5c3; }
 
-  .mapbox { position: relative; padding: 6px 8px 10px; min-height: 240px; }
-  .mapbox svg { display: block; width: 100%; }
-  .map-land { fill: #2f2f2f; }
-  .geo-point { fill: var(--s-accent); opacity: .85; }
-  .geo-point.hot { fill: var(--s-red); }
-  .map-note {
-    position: absolute; left: 14px; top: 10px; font-size: 11px; color: var(--s-muted);
-    background: rgba(11,15,20,.72); padding: 2px 8px; border-radius: 4px;
-  }
-  .map-badge { position: absolute; right: 14px; top: 10px; font-size: 11px; color: var(--s-muted); }
-  .globe-canvas { display: block; width: 100%; height: 300px; cursor: grab; touch-action: none; }
-  .globe-canvas:active { cursor: grabbing; }
-  .screen-shell .globe-canvas { height: 320px; }
-  /* 科技连线地图 */
-  .arc-canvas { display: block; width: 100%; height: 300px; cursor: crosshair; touch-action: none; }
-  .screen-shell .arc-canvas { height: 320px; }
-  .map-tip {
-    position: absolute; pointer-events: none; z-index: 5; max-width: 260px;
-    background: rgba(10,22,38,.92); border: 1px solid rgba(56,214,255,.45);
-    border-radius: 8px; padding: 8px 12px; font-size: 12px; color: #cfeaff;
-    box-shadow: 0 6px 24px rgba(0,0,0,.45), 0 0 12px rgba(56,214,255,.18);
-    transform: translate(14px, -50%); white-space: nowrap;
-  }
-  .map-tip.flip { transform: translate(calc(-100% - 14px), -50%); }
-  .map-tip.hidden { display: none; }
-  .map-tip .t1 { font-weight: 600; color: #7fe3ff; font-size: 13px; }
-  .map-tip .t2 { color: #9fc6dd; margin-top: 2px; }
-  .map-tip .t2 b { color: #fff; font-weight: 600; }
-  .screen-shell.light .map-tip {
-    background: rgba(255,252,247,.97); border-color: rgba(196,110,50,.45); color: #5a4630;
-    box-shadow: 0 6px 24px rgba(120,80,40,.18);
-  }
-  .screen-shell.light .map-tip .t1 { color: #b05f28; }
-  .screen-shell.light .map-tip .t2 { color: #8a6f56; }
-  .screen-shell.light .map-tip .t2 b { color: #3a2a1a; }
-  /* 南海诸岛插图（领土要素） */
-  .scs-box { fill: rgba(18,18,18,.35); stroke: #4a4a4a; stroke-width: 1; }
-  .scs-line { stroke: #5f5f5f; stroke-width: 1; stroke-dasharray: 3 2; fill: none; }
-  .scs-dot { fill: #6f6f6f; }
-  .scs-label { fill: #8b9097; font-size: 7px; }
-  .screen-shell.light .scs-box { fill: rgba(255,255,255,.4); stroke: #c9beb2; }
-  .screen-shell.light .scs-line { stroke: #b5a696; }
-  .screen-shell.light .scs-dot { fill: #a08a74; }
-  .screen-shell.light .scs-label { fill: #8a745c; }
+/* ============================ 表单 ============================ */
+label { display: block; font-size: 12px; color: var(--shade-60); margin-bottom: 5px; letter-spacing: .01em; }
+input, select, textarea {
+  font: inherit; font-size: 13px;
+  width: 100%; min-height: var(--ctrl-h); padding: 7px 12px;
+  border: 1px solid var(--hairline); border-radius: var(--r-md);
+  background: var(--white); color: var(--ink);
+  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+input::placeholder, textarea::placeholder { color: var(--shade-40); }
+input:focus, select:focus, textarea:focus {
+  outline: none; border-color: var(--ink);
+  box-shadow: 0 0 0 3px rgba(0,0,0,.07);
+}
+input[type="checkbox"], input[type="radio"] {
+  width: 14px; height: 14px; min-height: 0; padding: 0; margin: 0;
+  accent-color: var(--ink); flex: none;
+}
+select { appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--shade-50) 50%), linear-gradient(135deg, var(--shade-50) 50%, transparent 50%); background-position: calc(100% - 16px) 15px, calc(100% - 11px) 15px; background-size: 5px 5px, 5px 5px; background-repeat: no-repeat; padding-right: 32px; }
+select option { background: var(--white); color: var(--ink); }
+select[multiple] { background-image: none; padding-right: 12px; min-height: 80px; }
+input[readonly] { background: var(--paper-soft); color: var(--shade-60); }
+textarea { resize: vertical; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; }
 
-  .rank-h { padding: 10px 14px 0; font-size: 11px; color: var(--s-muted); }
-  .ranklist { padding: 6px 14px 12px; display: grid; gap: 7px; }
-  .rankrow {
-    display: grid; grid-template-columns: 16px minmax(60px, 1fr) 90px 62px;
-    gap: 8px; align-items: center; font-size: 12px;
-  }
-  .rankrow .idx { color: #6f6f6c; font-variant-numeric: tabular-nums; }
-  /* 名称 + 可选小字（归属地）两行布局，IP 排行不再挤成一行截断 */
-  .rankrow .nm-wrap { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-  .rankrow .nm { color: #d0d0cd; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .rankrow .nm-sub {
-    color: var(--s-muted); font-size: 11px; line-height: 1.35;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .rankrow .track { height: 6px; background: #2a2a2a; border-radius: 4px; overflow: hidden; }
-  .rankrow .fill { display: block; height: 100%; border-radius: 4px; background: linear-gradient(90deg, #8c7a68, #f1d6bf); }
-  .rankrow .num { text-align: right; color: var(--s-text); font-variant-numeric: tabular-nums; }
+form {
+  padding: 20px; display: grid; gap: 14px 18px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end; border-bottom: 1px solid var(--hairline);
+}
+form > div { min-width: 0; }
+@media (max-width: 760px) { form { grid-template-columns: 1fr; } }
+form .wide { grid-column: 1 / -1; }
+form .hint, form .sub { grid-column: 1 / -1; font-size: 11.5px; color: var(--shade-60); margin-top: -4px; }
 
-  .donut-wrap { display: flex; gap: 12px; align-items: center; padding: 10px 14px 14px; flex-wrap: wrap; }
-  .donut-legend { flex: 1; min-width: 120px; display: grid; gap: 5px; font-size: 12px; }
-  .legendrow { display: grid; grid-template-columns: 8px minmax(40px,1fr) 54px 48px; gap: 6px; align-items: center; color: #d0d0cd; }
-  .legendrow i { width: 8px; height: 8px; border-radius: 2px; }
-  .legendrow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .legendrow .num, .legendrow .pct { text-align: right; color: var(--s-muted); font-variant-numeric: tabular-nums; }
-  .donut-num { fill: #e6e6e6; font-size: 19px; font-weight: 600; }
-  .donut-label { fill: #8b9097; font-size: 9px; }
+.fieldset {
+  padding: 20px; display: grid; gap: 14px 18px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start; border-bottom: 1px solid var(--hairline);
+}
+.fieldset:last-child { border-bottom: none; }
+.fieldset > div { min-width: 0; }
+.fieldset h3 {
+  grid-column: 1 / -1; font-size: 10.5px; margin: 0;
+  color: var(--shade-60); font-weight: 500; letter-spacing: .14em; text-transform: uppercase;
+  font-family: var(--font-ui);
+}
+.fieldset .row { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.fieldset .row input[type="checkbox"], .fieldset .row input[type="radio"] { width: auto; }
+.fieldset .wide { grid-column: 1 / -1; }
+.fieldset .hint { grid-column: 1 / -1; font-size: 11.5px; color: var(--shade-60); margin-top: -4px; line-height: 1.65; }
+@media (max-width: 760px) { .fieldset { grid-template-columns: 1fr; } }
 
-  .darktable { width: 100%; border-collapse: collapse; }
-  .darktable th {
-    background: #1f1f1f; color: var(--s-muted); font-size: 11px; font-weight: 500;
-    border-bottom: 1px solid var(--s-border); padding: 8px 12px; text-align: left;
-  }
-  .darktable td { padding: 7px 12px; border-bottom: 1px solid #2b2b2b; font-size: 12px; color: #d0d0cd; }
-  .darktable tr:last-child td { border-bottom: none; }
-  .darktable .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
-  .darktable .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .darktable .geo { color: var(--s-muted); font-size: 11px; }
-  .darktable tbody tr:hover { background: #262626; }
-  .live-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--s-green); margin-right: 6px; }
+.filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.filters label { margin: 0; }
+.filters select, .filters input { width: auto; min-width: 116px; height: var(--ctrl-h-sm); min-height: var(--ctrl-h-sm); padding: 4px 10px; font-size: 12px; }
+.filters select { background-position: calc(100% - 14px) 12px, calc(100% - 9px) 12px; padding-right: 28px; }
+.filters button { height: var(--ctrl-h-sm); padding: 0 14px; font-size: 11.5px; }
 
-  .report-list { max-height: 640px; overflow-y: auto; }
-  .report-item {
-    padding: 10px 14px; border-bottom: 1px solid #2b2b2b; cursor: pointer;
-    display: flex; justify-content: space-between; gap: 10px; font-size: 12px;
-  }
-  .report-item:hover { background: #262626; }
-  .report-item.active { background: #2a2a2a; box-shadow: inset 2px 0 0 var(--s-accent); }
-  .report-item .date { color: #e6e6e6; font-weight: 500; }
-  .report-item .sub { color: var(--s-muted); font-size: 11px; margin-top: 2px; }
-  .report-item .rate { color: var(--s-red); font-variant-numeric: tabular-nums; }
-  .report-body { padding: 14px; }
-  .report-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 8px; margin-bottom: 12px; }
-  .report-kpis .kpi { padding: 10px 12px; }
-  .report-kpis .kpi .kpi-value { font-size: 20px; }
-  .report-block { margin-top: 14px; }
-  .report-block h3 { font-size: 12px; color: var(--s-muted); font-weight: 500; margin: 0 0 8px; }
-  .report-grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.toolbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 12px; margin-bottom: 16px;
+  background: var(--white); border: 1px solid var(--hairline);
+  border-radius: var(--r-lg); box-shadow: var(--shadow-paper);
+}
+.toolbar input:not([type="checkbox"]):not([type="radio"]) { width: auto; min-width: 220px; flex: 1 1 240px; }
+.toolbar select { width: auto; }
+.toolbar label { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; }
 
-  /* ---------- 防护大屏 ---------- */
-  .screen-overlay { position: fixed; inset: 0; z-index: 60; display: none; overflow: auto; background: #0a0a0a; }
-  .screen-overlay.show { display: block; }
-  .screen-shell {
-    --sc-bg: #0a0a0a; --sc-card: rgba(12, 21, 31, .9); --sc-border: #353535;
-    --sc-text: #e6e6e6; --sc-muted: #8b9097; --sc-accent: #f1d6bf;
-    --sc-red: #ef7a7a; --sc-green: #66d9a8;
-    min-height: 100vh; color: var(--sc-text);
-    background: radial-gradient(1200px 600px at 50% -10%, #1f1f1f 0%, var(--sc-bg) 60%);
-    padding: 18px 26px 26px; display: flex; flex-direction: column; gap: 14px;
-  }
-  .screen-shell.light {
-    --sc-bg: #eef2f6; --sc-card: #ffffff; --sc-border: #ddd5cc;
-    --sc-text: #172532; --sc-muted: #63788b; --sc-accent: #8a6a4a;
-    --sc-red: #c25a56; --sc-green: #3f7a62;
-    background: radial-gradient(1200px 600px at 50% -10%, #e8e0d8 0%, var(--sc-bg) 70%);
-  }
-  .screen-head {
-    display: flex; justify-content: space-between; align-items: center; gap: 16px;
-    border-bottom: 1px solid var(--sc-border); padding-bottom: 12px;
-  }
-  .screen-title { font-size: 24px; font-weight: 600; letter-spacing: .06em; cursor: text; }
-  .screen-sub { font-size: 12px; color: var(--sc-muted); margin-top: 4px; }
-  .screen-tools { display: flex; gap: 8px; }
-  .screen-tools button {
-    background: transparent; border: 1px solid var(--sc-border); color: var(--sc-muted);
-    font-size: 12px; padding: 5px 12px; border-radius: 6px; cursor: pointer;
-  }
-  .screen-tools button:hover { color: var(--sc-text); border-color: var(--sc-accent); }
-  .screen-kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
-  .screen-kpis .skpi { background: var(--sc-card); border: 1px solid var(--sc-border); border-radius: 10px; padding: 12px 16px; }
-  .screen-kpis .skpi-label { font-size: 12px; color: var(--sc-muted); letter-spacing: .04em; }
-  .screen-kpis .skpi-value {
-    font-size: 30px; font-weight: 600; color: var(--sc-accent);
-    font-variant-numeric: tabular-nums; margin-top: 4px;
-  }
-  .screen-kpis .skpi.hot .skpi-value { color: var(--sc-red); }
-  .screen-kpis .skpi.green .skpi-value { color: var(--sc-green); }
-  .screen-row { display: grid; gap: 12px; }
-  .screen-row.main { grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); }
-  .screen-row.split3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr); }
-  .screen-shell .dcard { background: var(--sc-card); border-color: var(--sc-border); }
-  .screen-shell .dcard > header { border-color: var(--sc-border); }
-  .screen-shell .dcard > header h2 { color: var(--sc-text); }
-  .screen-shell .chart-svg .grid { stroke: #353535; }
-  .screen-shell.light .chart-svg .grid { stroke: #e6e6e6; }
-  .screen-shell .chart-svg .axis { fill: #8b9097; }
-  .screen-shell.light .seg { background: #f1ece6; border-color: #ddd5cc; }
-  .screen-shell.light .seg button.on { background: #e8dccd; color: #5a4630; }
-  .screen-shell .map-land { fill: #2f2f2f; }
-  .screen-shell.light .map-land { fill: #cdc4bb; }
-  .screen-shell.light .darktable th { background: #f5f0ea; color: #63788b; border-color: #ddd5cc; }
-  .screen-shell.light .darktable td { color: #172532; border-color: #e5ded6; }
-  .screen-shell.light .rankrow .nm { color: #2b2b2b; }
-  .screen-shell.light .rankrow .track { background: #f1ece6; }
-  .screen-shell.light .rankrow .num { color: #172532; }
-  .screen-shell.light .donut-num { fill: #172532; }
-  @media (max-width: 1100px) {
-    .screen-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .screen-row.main, .screen-row.split3 { grid-template-columns: 1fr; }
-  }
+.hint { font-size: 11.5px; color: var(--shade-60); line-height: 1.65; }
+.sub { font-size: 11.5px; color: var(--shade-60); }
 
-  /* 系统设置 / 应用详情：独立页签，避免与统计页的 .stats-panel 互相干扰 */
-  .sys-tabs { display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }
-  .sys-tabs a {
-    padding: 7px 14px; border-radius: 7px; cursor: pointer; font-size: 13px;
-    color: var(--muted); border: 1px solid transparent; user-select: none;
-  }
-  .sys-tabs a:hover { background: #232323; color: var(--text); }
-  .sys-tabs a.active { background: #2a2a2a; color: #fff; }
-  .sys-panel { display: none; }
-  .sys-panel.active { display: block; }
-  .sys-panel .card, .sys-panel .dcard { margin-bottom: 14px; }
-  .sys-info-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1px; background: var(--border); }
-  .sys-info-grid > div { background: var(--card); padding: 14px 16px; }
-  .sys-info-grid b { display: block; margin-top: 6px; font-size: 16px; font-variant-numeric: tabular-nums; }
-  .sys-info-grid span { font-size: 12px; color: var(--muted); }
+/* ============================ 提示条 ============================ */
+.msg {
+  display: none; margin-bottom: 16px; padding: 12px 16px;
+  border-radius: var(--r-lg); font-size: 12.5px; border: 1px solid transparent;
+}
+.msg.show { display: block; }
+.msg.error { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-line); }
+.msg.ok { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-line); }
 
-  /* ============================================================
-     UI 2.0：统一深色设计系统
-     卡片 / 页签 / 表格 / 表单 / 侧边栏共用一套 tokens，
-     统计页不再单独使用浅色外壳，避免页与页之间割裂。
-     ============================================================ */
-  :root {
-    color-scheme: dark;
-    --bg: #181818;
-    --card: #232323;
-    --card-2: #1f1f1f;
-    --border: #353535;
-    --border-soft: #2b2b2b;
-    --text: #e6e6e6;
-    --muted: #8b9097;
-    --accent: #f1d6bf;
-    --accent-soft: rgba(241, 214, 191, 0.12);
-    --danger: #ef7a7a;
-    --ok: #66d9a8;
-    --warn: #e3b341;
-    --sidebar: #141414;
-    --radius: 6px;
-    --s-bg: var(--bg);
-    --s-card: var(--card);
-    --s-border: var(--border);
-    --s-text: var(--text);
-    --s-muted: var(--muted);
-    --s-accent: var(--accent);
-    --s-green: var(--ok);
-    --s-red: var(--danger);
-    --s-amber: var(--warn);
-    --s-purple: #a371f7;
-  }
+.security-banner {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 12px 16px; margin-bottom: 16px;
+  border-radius: var(--r-lg); font-size: 12.5px; line-height: 1.6;
+  background: var(--warn-soft); color: var(--warn); border: 1px solid var(--warn-line);
+}
+.security-banner button { height: var(--ctrl-h-sm); padding: 0 14px; font-size: 11.5px; border-color: var(--warn-line); color: var(--warn); background: transparent; }
+.security-banner button:hover { background: var(--warn); color: #fff; border-color: var(--warn); }
 
-  ::-webkit-scrollbar { width: 10px; height: 10px; }
-  ::-webkit-scrollbar-thumb {
-    background: #3a3a3a; border-radius: 6px; border: 2px solid var(--bg);
-  }
-  ::-webkit-scrollbar-track { background: transparent; }
+/* ============================ 标签 / 状态 ============================ */
+.tag {
+  display: inline-block; padding: 2px 11px; border-radius: var(--r-pill);
+  font-size: 11px; font-weight: 500; letter-spacing: .02em;
+  background: var(--shade-30); color: var(--ink); white-space: nowrap;
+}
+.tag.allow { background: var(--aloe); color: var(--ink); }
+.tag.deny, .tag.block { background: var(--danger-soft); color: var(--danger); }
+.tag.log, .tag.observe { background: var(--warn-soft); color: var(--warn); }
 
-  body {
-    background: var(--bg);
-    font-size: 13.5px;
-  }
+.status {
+  display: inline-block; min-width: 40px; text-align: center;
+  padding: 2px 9px; border-radius: var(--r-pill);
+  font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums;
+}
+.status.st-2 { background: var(--aloe); color: var(--ink); }
+.status.st-3 { background: var(--shade-30); color: var(--ink); }
+.status.st-4 { background: var(--warn-soft); color: var(--warn); }
+.status.st-5 { background: var(--danger-soft); color: var(--danger); }
 
-  /* ---------- 侧边栏 ---------- */
-  .sidebar {
-    width: 218px;
-    background: linear-gradient(180deg, #141414 0%, var(--sidebar) 100%);
-    border-right: 1px solid #262626;
-  }
-  .brand {
-    display: flex; align-items: center; gap: 10px;
-    padding: 16px 16px 14px; border-bottom: 1px solid #262626;
-    font-size: 15px; letter-spacing: 0.01em;
-  }
-  .brand-mark {
-    width: 30px; height: 30px; flex-shrink: 0; border-radius: 9px;
-    display: grid; place-items: center;
-    background: linear-gradient(135deg, #f1d6bf, #b89b82);
-    color: #fff; font-size: 14px; font-weight: 700;
-    box-shadow: 0 4px 14px rgba(241, 214, 191, 0.18);
-  }
-  .brand-text { font-size: 15px; font-weight: 600; color: #fff; line-height: 1.2; }
-  .brand-text small {
-    display: block; margin-top: 2px; font-size: 10.5px;
-    font-weight: 400; color: #7a7a77; letter-spacing: 0.02em;
-  }
-  .nav { padding: 10px 0 22px; }
-  .nav-group { padding: 4px 0; }
-  .nav-title {
-    padding: 8px 18px 4px; font-size: 10.5px; letter-spacing: 0.12em;
-    color: #6f6f6c; text-transform: uppercase;
-  }
-  .nav a {
-    margin: 2px 10px; padding: 8px 12px; border-radius: 8px;
-    border-left: 0; color: #a9a9a6; font-size: 13px;
-    transition: background 0.15s ease, color 0.15s ease;
-  }
-  .nav a:hover { background: #232323; color: var(--text); }
-  .nav a.active {
-    background: rgba(241, 214, 191, 0.10); color: #fff;
-    box-shadow: inset 2px 0 0 var(--accent);
-  }
-  .nav .badge {
-    float: right; margin-top: 1px; padding: 0 7px;
-    background: #2a2a2a; color: #a9a9a6; border-radius: 999px;
-  }
-  .nav .badge.alert { background: #3a1d22; color: #f0a0a0; }
+/* ============================ 分页 ============================ */
+.pager {
+  display: flex; gap: 10px; align-items: center; justify-content: center;
+  padding: 16px; font-size: 11.5px; color: var(--shade-60);
+  border-top: 1px solid var(--hairline);
+}
+.pager:empty { display: none; }
+.pager button { height: var(--ctrl-h-sm); padding: 0 16px; font-size: 11.5px; }
 
-  /* ---------- 顶栏与内容区 ---------- */
-  .topbar {
-    height: 60px; padding: 0 28px;
-    background: rgba(11, 15, 20, 0.82);
-    backdrop-filter: blur(12px);
-    border-bottom: 1px solid var(--border);
-    position: sticky; top: 0; z-index: 10;
-  }
-  .topbar h1 { font-size: 16px; letter-spacing: 0.01em; }
-  .topbar .meta { gap: 8px; }
-  .topbar .meta span {
-    padding: 4px 10px; border-radius: 999px;
-    background: #1f1f1f; border: 1px solid var(--border);
-    font-size: 11.5px;
-  }
-  .content { padding: 20px 28px 48px; }
-  .page.active { animation: page-in 0.18s ease; }
-  @keyframes page-in {
-    from { opacity: 0; transform: translateY(4px); }
-    to { opacity: 1; transform: none; }
-  }
+/* ============================ 页签 ============================ */
+.stats-head {
+  display: flex; justify-content: space-between; align-items: flex-end; gap: 16px;
+  flex-wrap: wrap; margin-bottom: 4px;
+}
+.stats-filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.stats-filters select, .stats-filters input { width: auto; min-width: 128px; height: var(--ctrl-h-sm); min-height: var(--ctrl-h-sm); padding: 4px 10px; font-size: 12px; }
+.stats-filters select { background-position: calc(100% - 14px) 12px, calc(100% - 9px) 12px; padding-right: 28px; }
+.stats-filters button { height: var(--ctrl-h-sm); padding: 0 14px; font-size: 11.5px; }
 
-  /* ---------- 卡片 ---------- */
-  section.card, .dcard {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.02), 0 10px 28px rgba(0, 0, 0, 0.16);
-    overflow: hidden;
-  }
-  section.card { margin-bottom: 16px; }
-  section.card > header, .dcard > header {
-    padding: 12px 16px;
-    border-bottom: 1px solid var(--border);
-    background: rgba(255, 255, 255, 0.015);
-  }
-  section.card > header h2, .dcard > header h2 { font-size: 13.5px; }
-  .dcard > header h2 { color: var(--text); }
-  .dcard .empty { color: var(--muted); }
+.stats-tabs, .sys-tabs {
+  display: flex; gap: 4px; flex-wrap: wrap;
+  border-bottom: 1px solid var(--hairline);
+  margin: 0 0 20px; padding: 0;
+}
+.stats-tabs a, .sys-tabs a {
+  position: relative; margin-bottom: -1px; padding: 11px 14px 12px;
+  border-bottom: 1.5px solid transparent;
+  color: var(--shade-60); font-size: 12.5px; cursor: pointer; user-select: none;
+  transition: color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+.stats-tabs a:hover, .sys-tabs a:hover { color: var(--ink); }
+.stats-tabs a.active, .sys-tabs a.active { color: var(--ink); border-bottom-color: var(--ink); font-weight: 500; }
+.stats-tabs a span, .sys-tabs a span { margin-left: 6px; font-size: 11px; color: var(--shade-60); font-variant-numeric: tabular-nums; }
+.sys-tabs a.active span { color: var(--ink); }
+section.card > .sys-tabs { margin: 0; padding: 0 20px; }
+.stats-panel { display: none; }
+.stats-panel.active { display: block; }
+.sys-panel { display: none; }
+.sys-panel.active { display: block; }
+.sys-panel .card, .sys-panel .dcard { margin-bottom: var(--sp-4); }
+.stats-wrap { color: var(--ink); }
 
-  /* ---------- 表格 ---------- */
-  th {
-    background: var(--card-2); color: var(--muted);
-    font-size: 11.5px; letter-spacing: 0.03em;
-    border-bottom: 1px solid var(--border);
-  }
-  td { border-bottom: 1px solid var(--border-soft); }
-  tbody tr:hover td { background: #262626; }
-  tr:last-child td { border-bottom: none; }
-  code { color: #f1d6bf; }
+/* ============================ KPI ============================ */
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(186px, 1fr)); gap: 12px; margin-bottom: 16px; }
 
-  /* ---------- 表单与按钮 ---------- */
-  button {
-    background: #232323; border: 1px solid #3a3a3a; color: var(--text);
-    border-radius: 8px; padding: 6px 12px;
-    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-  }
-  button:hover { background: #2a2a2a; border-color: #4a4a4a; }
-  button.primary { background: #f1d6bf; border-color: #f1d6bf; color: #1a1a1a; font-weight: 600; }
-  button.primary:hover { background: #e8c9ae; border-color: #e8c9ae; }
-  button.danger { background: #2a1b1b; border-color: #5a2a2a; color: #ef7a7a; }
-  button.danger:hover { background: #332020; border-color: #6a3434; }
-  button:disabled { opacity: 0.45; }
+.kpi, .stat {
+  position: relative; overflow: hidden;
+  background: var(--white); border: 1px solid var(--hairline); border-radius: var(--r-lg);
+  padding: 16px 18px 18px;
+  box-shadow: var(--shadow-paper);
+  transition: border-color var(--dur) var(--ease), transform var(--dur) var(--ease);
+}
+.kpi:hover, .stat:hover { border-color: var(--shade-30); }
+.kpi .kpi-label, .stat .label {
+  font-size: 10.5px; font-weight: 500; letter-spacing: .12em; text-transform: uppercase;
+  color: var(--shade-60); margin-bottom: 8px;
+}
+.kpi .kpi-value, .stat .value {
+  font-family: var(--font-display);
+  font-size: 34px; font-weight: 300; line-height: 1.05;
+  letter-spacing: -.01em; font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.kpi .kpi-sub { font-size: 11px; color: var(--shade-60); margin-top: 7px; min-height: 15px; line-height: 1.4; }
+.kpi.hot .kpi-value, .stat.danger .value { color: var(--danger); }
+.kpi.ok .kpi-value, .stat.ok .value { color: var(--ok); }
+/* 实时连接：全页唯一的 aloe 填充卡，对应规范的 featured 层级 */
+.kpi.live { background: var(--aloe); border-color: var(--aloe); }
+.kpi.live .kpi-label, .kpi.live .kpi-sub { color: #1c5b3f; }
+.kpi.live .kpi-value { color: var(--ink); }
+.kpi.live:hover { border-color: #a9f5c3; }
+.kpi.live .kpi-label::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  background: #1f6b4c; margin-right: 7px; vertical-align: 1px;
+  animation: livepulse 1.6s ease-in-out infinite;
+}
+@keyframes livepulse { 0%,100% { opacity: 1; } 50% { opacity: .25; } }
 
-  input, select, textarea {
-    background: #1f1f1f; border: 1px solid #3a3a3a; color: var(--text);
-    border-radius: 8px;
-  }
-  input:focus, select:focus, textarea:focus {
-    outline: none; border-color: var(--accent);
-    box-shadow: 0 0 0 3px rgba(241, 214, 191, 0.18);
-  }
-  select option { background: #1f1f1f; color: var(--text); }
-  ::placeholder { color: #7a7a77; }
-  label { color: #a9a9a6; }
-  .fieldset h3 { color: #a9a9a6; letter-spacing: 0.04em; }
-  form, .fieldset { border-bottom-color: var(--border); }
+/* ============================ 网格布局 ============================ */
+.stats-cols, .cols { display: grid; gap: 12px; margin-bottom: 12px; }
+.cols { grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); }
+.stats-cols.two { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.stats-cols.three { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.stats-cols.wide-left, .stats-cols.maprow { grid-template-columns: minmax(0, 2.1fr) minmax(220px, 1fr); }
+.stats-cols.report-cols { grid-template-columns: 272px minmax(0, 1fr); }
+@media (max-width: 1080px) {
+  .cols, .stats-cols.wide-left, .stats-cols.maprow, .stats-cols.report-cols { grid-template-columns: 1fr; }
+}
 
-  .filters select, .filters input { background: #1f1f1f; }
-  input[type="checkbox"], input[type="radio"] { width: auto; }
-  .toolbar select { width: auto; }
-  .toolbar input:not([type="checkbox"]):not([type="radio"]) {
-    width: auto; min-width: 200px; flex: 1 1 220px;
-  }
-  .toolbar label { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; }
-  .toolbar {
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-    padding: 10px 12px; margin-bottom: 14px;
-    background: var(--card); border: 1px solid var(--border);
-    border-radius: var(--radius);
-  }
+/* ============================ 图表 ============================ */
+.chart { padding: 10px 8px 6px; min-height: 240px; display: grid; place-items: center; }
+.chart-svg { display: block; width: 100%; overflow: visible; }
+.chart-svg .grid { stroke: var(--hairline); stroke-width: 1; stroke-dasharray: 2 5; }
+.chart-svg .axis { fill: var(--shade-60); font-size: 10px; font-family: var(--font-ui); letter-spacing: .02em; }
+.chart-legend, .legend {
+  display: flex; gap: 16px; font-size: 11px; color: var(--shade-60); align-items: center;
+}
+.chart-legend span { display: inline-flex; align-items: center; }
+.chart-legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+.legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
 
-  /* ---------- 标签与状态 ---------- */
-  .tag { background: var(--accent-soft); color: #f1d6bf; border-radius: 5px; white-space: nowrap; }
-  .tag.deny, .tag.block { background: rgba(240, 106, 106, 0.14); color: #f39a9a; }
-  .tag.allow { background: rgba(61, 220, 151, 0.14); color: #6fe0b4; }
-  .tag.log, .tag.observe { background: rgba(227, 179, 65, 0.14); color: #e8c06a; }
+.donut-wrap { display: flex; gap: 14px; align-items: center; padding: 12px 18px 18px; flex-wrap: wrap; }
+.donut-legend { flex: 1; min-width: 130px; display: grid; gap: 7px; font-size: 12px; }
+.legendrow { display: grid; grid-template-columns: 8px minmax(40px,1fr) 56px 52px; gap: 8px; align-items: center; color: var(--ink); }
+.legendrow i { width: 8px; height: 8px; border-radius: 2px; }
+.legendrow .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.legendrow .num, .legendrow .pct { text-align: right; color: var(--shade-60); font-variant-numeric: tabular-nums; font-size: 11px; }
+.donut-num { fill: var(--ink); font-size: 21px; font-weight: 300; font-family: var(--font-display); }
+.donut-label { fill: var(--shade-60); font-size: 9px; letter-spacing: .12em; }
 
-  .status.st-2 { background: rgba(61, 220, 151, 0.14); color: #6fe0b4; }
-  .status.st-3 { background: var(--accent-soft); color: #f1d6bf; }
-  .status.st-4 { background: rgba(227, 179, 65, 0.14); color: #e8c06a; }
-  .status.st-5 { background: rgba(240, 106, 106, 0.14); color: #f39a9a; }
+.rank-h { padding: 12px 18px 0; font-size: 10.5px; letter-spacing: .12em; text-transform: uppercase; color: var(--shade-60); }
+.ranklist { padding: 8px 18px 16px; display: grid; gap: 9px; }
+.rankrow { display: grid; grid-template-columns: 18px minmax(60px, 1fr) 90px 62px; gap: 10px; align-items: center; font-size: 12px; }
+.rankrow .idx { color: var(--shade-60); font-variant-numeric: tabular-nums; font-size: 11px; }
+.rankrow .nm-wrap { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.rankrow .nm { color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rankrow .nm-sub { color: var(--shade-60); font-size: 10.5px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rankrow .track { height: 5px; background: var(--paper-soft); border-radius: var(--r-pill); overflow: hidden; }
+.rankrow .fill { display: block; height: 100%; border-radius: var(--r-pill); background: var(--ink); }
+.rankrow .num { text-align: right; color: var(--ink); font-variant-numeric: tabular-nums; }
 
-  .msg.error {
-    background: rgba(240, 106, 106, 0.12);
-    border: 1px solid #4a2a2a; color: #f3a0a0;
-  }
-  .msg.ok {
-    background: rgba(61, 220, 151, 0.12);
-    border: 1px solid #1f4637; color: #7fe0b6;
-  }
+/* 旧版趋势条（保留兼容） */
+.trend { display: flex; align-items: flex-end; gap: 3px; height: 150px; padding: 16px 16px 8px; }
+.trend .col { flex: 1; height: 100%; display: flex; align-items: flex-end; position: relative; }
+.trend .bar { width: 100%; background: var(--shade-30); border-radius: 2px 2px 0 0; position: relative; }
+.trend .bar .blocked { position: absolute; left: 0; right: 0; bottom: 0; background: var(--ember); border-radius: 2px 2px 0 0; }
+.trend .col:hover .bar { background: var(--ink); }
+.trend-axis { display: flex; justify-content: space-between; padding: 0 16px 12px; font-size: 10.5px; color: var(--shade-60); }
+.catlist { padding: 10px 18px 18px; display: grid; gap: 10px; }
+.catrow { display: grid; grid-template-columns: 90px 1fr 46px; gap: 10px; align-items: center; font-size: 12px; }
+.catrow .name { color: var(--shade-60); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.catrow .track { height: 5px; background: var(--paper-soft); border-radius: var(--r-pill); overflow: hidden; }
+.catrow .fill { display: block; height: 100%; background: var(--ink); border-radius: var(--r-pill); }
+.catrow .num { text-align: right; font-variant-numeric: tabular-nums; }
 
-  .logtable tbody tr:hover { background: transparent; }
-  .logtable tbody tr:hover td { background: #262626; }
-  .logtable .req { color: #b8a4d0; }
-  .rawrow td { background: #1f1f1f; }
-  .rawrow pre { color: #b8b8b5; }
+/* ============================ 分段控件 ============================ */
+.seg {
+  display: inline-flex; gap: 2px; padding: 2px;
+  background: var(--paper-soft); border: 1px solid var(--hairline);
+  border-radius: var(--r-pill);
+}
+.seg button {
+  height: 24px; padding: 0 12px; font-size: 11px;
+  border: none; background: transparent; color: var(--shade-60);
+  border-radius: var(--r-pill);
+}
+.seg button:hover { background: transparent; color: var(--ink); }
+.seg button.on { background: var(--ink); color: var(--on-ink); }
+.seg button.on:hover { color: var(--on-ink); }
 
-  .trend .bar { background: #6f6257; }
-  .catrow .track { background: #2a2a2a; }
+/* ============================ 地图 ============================ */
+.mapbox { position: relative; padding: 8px 10px 12px; min-height: 250px; }
+.mapbox svg { display: block; width: 100%; }
+.map-land { fill: var(--paper-soft); stroke: var(--hairline); stroke-width: .6; }
+.geo-point { fill: var(--ink); opacity: .8; }
+.geo-point.hot { fill: var(--ember); }
+.map-note {
+  position: absolute; left: 18px; top: 12px;
+  font-size: 10.5px; letter-spacing: .06em; color: var(--shade-60);
+  background: rgba(251,251,245,.8); padding: 3px 9px; border-radius: var(--r-pill);
+}
+.map-badge { position: absolute; right: 18px; top: 12px; font-size: 10.5px; color: var(--shade-60); }
+.arc-canvas { display: block; width: 100%; height: 300px; cursor: crosshair; touch-action: none; }
+.screen-shell .arc-canvas { height: 320px; }
+.map-tip {
+  position: absolute; pointer-events: none; z-index: 5; max-width: 280px;
+  padding: 9px 13px; border-radius: var(--r-md);
+  background: var(--white); border: 1px solid var(--hairline);
+  box-shadow: var(--shadow-lift);
+  font-size: 11.5px; color: var(--shade-60);
+  transform: translate(14px, -50%); white-space: nowrap;
+}
+.map-tip.flip { transform: translate(calc(-100% - 14px), -50%); }
+.map-tip.hidden { display: none; }
+.map-tip .t1 { font-weight: 550; color: var(--ink); font-size: 12.5px; }
+.map-tip .t2 { color: var(--shade-60); margin-top: 3px; }
+.map-tip .t2 b { color: var(--ink); font-weight: 550; }
+/* 南海诸岛插图（领土要素） */
+.scs-box { fill: rgba(251,251,245,.55); stroke: var(--shade-30); stroke-width: 1; }
+.scs-line { stroke: var(--shade-40); stroke-width: 1; stroke-dasharray: 3 2; fill: none; }
+.scs-dot { fill: var(--shade-60); }
+.scs-label { fill: var(--shade-60); font-size: 7px; }
 
-  /* ---------- 统一页签 ---------- */
-  .stats-wrap {
-    background: transparent; border: 0; border-radius: 0;
-    padding: 0; min-height: 0; color: var(--text);
-  }
-  .stats-head { border-bottom: 0; padding-bottom: 0; margin-bottom: 16px; }
-  .stats-tabs, .sys-tabs {
-    display: flex; gap: 4px; flex-wrap: wrap;
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 16px; padding: 0;
-  }
-  .stats-tabs a, .sys-tabs a {
-    margin-bottom: -1px; padding: 10px 16px;
-    border: 0; border-bottom: 2px solid transparent; border-radius: 0;
-    background: transparent; color: var(--muted); font-size: 13px;
-  }
-  .stats-tabs a:hover, .sys-tabs a:hover {
-    background: transparent; color: var(--text);
-  }
-  .stats-tabs a.active, .sys-tabs a.active {
-    background: transparent; color: #fff;
-    border-bottom-color: var(--accent); box-shadow: none;
-  }
-  section.card > .sys-tabs {
-    margin: 0; padding: 0 16px; background: rgba(255, 255, 255, 0.012);
-  }
+/* ============================ 日报 ============================ */
+.report-list { max-height: 660px; overflow-y: auto; }
+.report-item {
+  padding: 12px 18px; border-bottom: 1px solid var(--hairline-soft); cursor: pointer;
+  display: flex; justify-content: space-between; gap: 10px; font-size: 12px;
+  transition: background var(--dur) var(--ease);
+}
+.report-item:hover { background: var(--paper-soft); }
+.report-item.active { background: var(--aloe); }
+.report-item .date { color: var(--ink); font-weight: 500; }
+.report-item .sub { color: var(--shade-60); font-size: 11px; margin-top: 3px; }
+.report-item .rate { color: var(--danger); font-variant-numeric: tabular-nums; }
+.report-body { padding: 18px; }
+.report-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.report-kpis .kpi { padding: 12px 14px; }
+.report-kpis .kpi .kpi-value { font-size: 22px; }
+.report-block { margin-top: 18px; }
+.report-block h3 {
+  font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase;
+  color: var(--shade-60); font-weight: 500; margin: 0 0 10px; font-family: var(--font-ui);
+}
+.report-grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
 
-  /* ---------- KPI / 图表 ---------- */
-  .kpi {
-    background: linear-gradient(160deg, #262626 0%, #1f1f1f 100%);
-    border: 1px solid var(--border); border-radius: var(--radius);
-    transition: border-color 0.15s ease;
-  }
-  .kpi:hover { border-color: #4a4a4a; }
-  .kpi .kpi-label, .kpi .kpi-sub { color: var(--muted); }
+/* 统计页里的表格（沿用通用表格规范，去掉旧深色覆写） */
+.darktable { width: 100%; border-collapse: collapse; }
+.darktable th { background: transparent; color: var(--shade-60); font-size: 10.5px; letter-spacing: .1em; border-bottom: 1px solid var(--hairline); padding: 9px 16px; }
+.darktable td { padding: 9px 16px; border-bottom: 1px solid var(--hairline-soft); font-size: 12px; color: var(--ink); }
+.darktable tr:last-child td { border-bottom: none; }
+.darktable .mono { font-family: var(--font-mono); }
+.darktable .num { text-align: right; font-variant-numeric: tabular-nums; }
+.darktable .geo { color: var(--shade-60); font-size: 10.5px; }
+.darktable tbody tr:hover { background: var(--paper-soft); }
+.live-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); margin-right: 6px; vertical-align: 1px; }
 
-  .chart-legend, .legend, .rank-h { color: var(--muted); }
-  .pager { border-top: 1px solid var(--border); }
+/* ============================ 日志页 ============================ */
+.logtable { font-size: 12px; }
+.logtable th { padding: 8px 14px; }
+.logtable td { padding: 8px 14px; white-space: nowrap; }
+.logtable tbody tr { cursor: pointer; }
+.logtable .mono, #attack-events .mono, #events .mono { font-family: var(--font-mono); }
+.logtable .path { max-width: 300px; overflow: hidden; text-overflow: ellipsis; }
+.logtable .num { text-align: right; font-variant-numeric: tabular-nums; }
+.logtable .req { color: var(--shade-60); }
+.logtable .muted { color: var(--shade-60); }
+.rawrow td { background: var(--paper-soft); padding: 0 !important; border-bottom: 1px solid var(--hairline); }
+.rawrow pre {
+  margin: 0; padding: 14px 18px; font-size: 11.5px; line-height: 1.7;
+  color: var(--shade-60); white-space: pre-wrap; word-break: break-all;
+  max-height: 320px; overflow: auto;
+}
+.rawrow.hidden { display: none; }
 
-  #attack-events, #events { overflow-x: auto; }
-  /* 事件表：固定列宽 + 单行省略。防止「人机验证」竖排、超长查询串撑爆行高 */
-  #attack-events table, #events table { min-width: 1180px; table-layout: fixed; }
-  #attack-events td, #events td,
-  #attack-events th, #events th {
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    vertical-align: middle;
-  }
-  #attack-events .mono, #events .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
-  #attack-events .col-time, #events .col-time { width: 132px; font-size: 11px; }
-  #attack-events .col-kind, #events .col-kind { width: 92px; }
-  #attack-events .col-ip, #events .col-ip { width: 236px; }
-  #attack-events .col-host, #events .col-host { width: 148px; font-size: 11px; }
-  #attack-events .col-app, #events .col-app { width: 104px; }
-  #attack-events .col-path { width: auto; font-size: 11px; }
-  #events .col-req { width: auto; }
-  #attack-events .col-rules, #events .col-rules { width: 168px; }
-  #attack-events .col-tags, #events .col-tags { width: 112px; }
-  #attack-events .col-score, #events .col-score { width: 54px; text-align: center; }
-  #attack-events .col-action, #events .col-action { width: 78px; }
-  #attack-events .col-op { width: 76px; }
-  #events .col-detail { width: 64px; }
-  /* IP 单元格：IP 一行 + 归属地小字一行 */
-  .ev-ip code {
-    display: block; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .ev-ip .geo-sub {
-    display: block; margin-top: 2px; font-size: 11px; color: var(--muted);
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .req-path { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; }
-  /* 展开的原始 JSON 行不受 nowrap / 裁剪限制 */
-  #attack-events .rawrow td, #events .rawrow td {
-    overflow: visible; white-space: normal; text-overflow: clip;
-  }
-  .rawrow pre {
-    white-space: pre-wrap; word-break: break-all;
-    max-height: 320px; overflow: auto; margin: 0;
-  }
+#attack-events, #events { overflow-x: auto; }
+#attack-events table, #events table { min-width: 1180px; table-layout: fixed; }
+#attack-events td, #events td, #attack-events th, #events th {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle;
+}
+#attack-events .col-time, #events .col-time { width: 132px; font-size: 11px; color: var(--shade-60); }
+#attack-events .col-kind, #events .col-kind { width: 92px; }
+#attack-events .col-ip, #events .col-ip { width: 236px; }
+#attack-events .col-host, #events .col-host { width: 148px; font-size: 11px; }
+#attack-events .col-app, #events .col-app { width: 104px; }
+#attack-events .col-path { width: auto; font-size: 11px; }
+#events .col-req { width: auto; }
+#attack-events .col-rules, #events .col-rules { width: 168px; }
+#attack-events .col-tags, #events .col-tags { width: 112px; }
+#attack-events .col-score, #events .col-score { width: 54px; text-align: center; }
+#attack-events .col-action, #events .col-action { width: 78px; }
+#attack-events .col-op { width: 76px; }
+#events .col-detail { width: 64px; }
+.ev-ip code { display: block; font-family: var(--font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; background: transparent; padding: 0; }
+.ev-ip .geo-sub { display: block; margin-top: 2px; font-size: 10.5px; color: var(--shade-60); overflow: hidden; text-overflow: ellipsis; }
+.req-path { font-family: var(--font-mono); font-size: 11px; }
+#attack-events .rawrow td, #events .rawrow td { overflow: visible; white-space: normal; text-overflow: clip; }
 
-  /* ---------- 防护应用：卡片列表（对齐雷池 /sites） ---------- */
-  .app-grid {
-    display: grid; gap: 14px;
-    grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
-  }
-  .app-card {
-    display: flex; flex-direction: column; min-width: 0;
-    background: var(--card); border: 1px solid var(--border);
-    border-radius: var(--radius); overflow: hidden;
-  }
-  .app-card.disabled { opacity: 0.6; }
-  .app-card-head {
-    display: flex; align-items: flex-start; justify-content: space-between;
-    gap: 10px; padding: 14px 16px 10px;
-  }
-  .app-name { font-size: 15px; font-weight: 600; color: #f0e9e2; line-height: 1.3; }
-  .app-name .app-id {
-    margin-left: 8px; font-family: ui-monospace, "SF Mono", Menlo, monospace;
-    font-size: 11px; font-weight: 400; color: var(--muted);
-  }
-  .app-sub { margin-top: 3px; font-size: 11.5px; color: var(--muted); }
-  .app-cols {
-    display: grid; grid-template-columns: 1fr 1fr;
-    gap: 8px 14px; padding: 0 16px 12px;
-  }
-  .app-cols .app-col { min-width: 0; }
-  .app-cols .app-col > span { display: block; font-size: 11px; color: var(--muted); }
-  .app-cols .app-col > b {
-    display: block; margin-top: 1px; font-size: 12.5px; font-weight: 500;
-    color: var(--text); word-break: break-all;
-  }
-  .app-cols .app-col code { color: var(--accent); }
-  .app-card-foot {
-    display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
-    margin-top: auto; padding: 9px 16px;
-    border-top: 1px solid var(--border-soft);
-    background: rgba(255, 255, 255, 0.012);
-  }
-  .chip {
-    font-size: 11.5px; line-height: 1.6; padding: 2px 9px;
-    border-radius: 4px; border: 1px solid var(--border);
-    background: #1f1f1f; color: var(--muted);
-  }
-  .chip:hover { border-color: #4a4a4a; color: var(--text); }
-  .chip.on {
-    background: var(--accent-soft); border-color: rgba(241, 214, 191, 0.34);
-    color: var(--accent);
-  }
-  .chip.off { background: #1b1b1b; color: #75757a; }
-  .chip.muted { cursor: default; opacity: 0.55; }
-  .chip.muted:hover { border-color: var(--border); color: var(--muted); }
-  .app-card-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
-  .app-card-actions button { font-size: 11.5px; padding: 3px 9px; }
-  .app-detail-actions {
-    display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
-    padding: 10px 16px; border-bottom: 1px solid var(--border);
-    background: rgba(255, 255, 255, 0.012);
-  }
-  .app-metrics {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
-    gap: 1px; background: var(--border);
-    border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden;
-  }
-  .app-metrics > div { background: var(--card-2); padding: 10px 12px; }
-  .app-metrics span { font-size: 11px; color: var(--muted); }
-  .app-metrics b { display: block; margin-top: 2px; font-size: 18px; font-variant-numeric: tabular-nums; }
-  @media (max-width: 760px) {
-    .app-grid { grid-template-columns: 1fr; }
-  }
+/* ============================ 防护应用 ============================ */
+.app-grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(370px, 1fr)); }
+.app-card {
+  display: flex; flex-direction: column; min-width: 0;
+  background: var(--white); border: 1px solid var(--hairline);
+  border-radius: var(--r-lg); overflow: hidden;
+  box-shadow: var(--shadow-paper);
+  transition: border-color var(--dur) var(--ease), transform var(--dur) var(--ease);
+}
+.app-card:hover { border-color: var(--shade-30); }
+.app-card.disabled { opacity: .58; }
+.app-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 18px 20px 12px; }
+.app-name { font-family: var(--font-display); font-size: 17px; font-weight: 400; line-height: 1.3; letter-spacing: .01em; }
+.app-name .app-id { margin-left: 8px; font-family: var(--font-mono); font-size: 10.5px; font-weight: 400; color: var(--shade-60); }
+.app-sub { margin-top: 4px; font-size: 11px; color: var(--shade-60); letter-spacing: .02em; }
+.app-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; padding: 0 20px 16px; }
+.app-cols .app-col { min-width: 0; }
+.app-cols .app-col > span { display: block; font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--shade-60); }
+.app-cols .app-col > b { display: block; margin-top: 3px; font-size: 12.5px; font-weight: 500; color: var(--ink); word-break: break-all; }
+.app-cols .app-col code { color: var(--ink); background: transparent; padding: 0; font-size: 11.5px; }
+.app-card-foot {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  margin-top: auto; padding: 12px 20px;
+  border-top: 1px solid var(--hairline-soft); background: var(--paper);
+}
+.chip {
+  font-size: 11px; line-height: 1.5; padding: 3px 11px;
+  border-radius: var(--r-pill); border: 1px solid var(--hairline);
+  background: var(--white); color: var(--shade-60); cursor: pointer;
+  transition: border-color var(--dur) var(--ease), color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+.chip:hover { border-color: var(--ink); color: var(--ink); }
+.chip.on { background: var(--aloe); border-color: var(--aloe); color: var(--ink); font-weight: 500; }
+.chip.on:hover { background: #a9f5c3; border-color: #a9f5c3; color: var(--ink); }
+.chip.off { background: var(--white); color: var(--shade-60); }
+.chip.muted { cursor: default; opacity: .55; }
+.chip.muted:hover { border-color: var(--hairline); color: var(--shade-60); }
+.app-card-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.app-card-actions button { height: 26px; padding: 0 11px; font-size: 11px; }
+.app-detail-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  padding: 14px 20px; border-bottom: 1px solid var(--hairline); background: var(--paper);
+}
+.app-metrics {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 1px; background: var(--hairline);
+  border: 1px solid var(--hairline); border-radius: var(--r-lg); overflow: hidden;
+}
+.app-metrics > div { background: var(--white); padding: 14px 16px; }
+.app-metrics span { font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--shade-60); }
+.app-metrics b { display: block; margin-top: 4px; font-family: var(--font-display); font-size: 22px; font-weight: 300; font-variant-numeric: tabular-nums; }
+@media (max-width: 820px) { .app-grid { grid-template-columns: 1fr; } .app-cols { grid-template-columns: 1fr; } }
 
-  /* ---------- 规则编辑器（模态） ---------- */
-  .modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; z-index: 80; }
-  .modal-mask.show { display: block; }
-  .modal {
-    position: fixed; top: 5vh; left: 50%; transform: translateX(-50%);
-    width: min(900px, 94vw); max-height: 90vh; overflow: auto;
-    background: var(--card); border: 1px solid var(--border); border-radius: 10px; z-index: 81;
-  }
-  .modal header { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px; border-bottom: 1px solid var(--border); }
-  .modal header h2 { margin: 0; font-size: 15px; }
-  .modal form { border-bottom: none; }
+/* ============================ 系统信息 ============================ */
+.sys-info-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1px; background: var(--hairline); }
+.sys-info-grid > div { background: var(--white); padding: 16px 20px; }
+.sys-info-grid span { font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--shade-60); }
+.sys-info-grid b { display: block; margin-top: 5px; font-family: var(--font-display); font-size: 18px; font-weight: 330; font-variant-numeric: tabular-nums; }
 
-  /* 多选下拉：原生 multiple select 是列表框不是下拉，包一层做成点击展开 + 复选框 */
-  .ms { position: relative; }
-  .ms-btn {
-    width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    background: #1f1f1f; border: 1px solid #3a3a3a; color: var(--text);
-    border-radius: 8px; padding: 7px 10px; font: inherit; font-size: 13px; cursor: pointer; text-align: left;
-  }
-  .ms-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ms-btn::after { content: '▾'; color: var(--muted); font-size: 11px; flex: none; }
-  .ms-menu {
-    display: none; position: absolute; z-index: 40; top: calc(100% + 4px); left: 0; right: 0;
-    max-height: 220px; overflow: auto; padding: 4px; background: #1f1f1f;
-    border: 1px solid #3a3a3a; border-radius: 8px; box-shadow: 0 10px 24px rgba(0,0,0,.45);
-  }
-  .ms.open .ms-menu { display: block; }
-  .ms-opt {
-    display: flex; align-items: center; gap: 8px; padding: 6px 8px; margin: 0;
-    border-radius: 6px; font-size: 13px; color: var(--text); cursor: pointer;
-  }
-  .ms-opt:hover { background: #2a2a2a; }
-  .ms-opt input { width: auto; }
-  .ms-opt.muted { color: var(--muted); cursor: default; }
+/* ============================ 模态 ============================ */
+.modal-mask { position: fixed; inset: 0; background: rgba(24,24,20,.42); display: none; z-index: 80; backdrop-filter: blur(2px); }
+.modal-mask.show { display: block; }
+.modal {
+  position: fixed; top: 5vh; left: 50%; transform: translateX(-50%);
+  width: min(900px, 94vw); max-height: 90vh; overflow: auto;
+  background: var(--white); border: 1px solid var(--hairline);
+  border-radius: var(--r-xl); z-index: 81;
+  box-shadow: var(--shadow-modal);
+}
+.modal header {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 20px 24px 16px; border-bottom: 1px solid var(--hairline);
+}
+.modal header h2 {
+  margin: 0; font-size: 19px; font-weight: 330; letter-spacing: .015em;
+  font-family: var(--font-display);
+}
+.modal header button { height: 30px; padding: 0 14px; font-size: 11.5px; }
+.modal form { border-bottom: none; }
+#login-modal .modal form, #password-modal .modal form, #totp-modal .modal form, #bind-panel form { grid-template-columns: 1fr; }
 
-  /* 页面用途说明：告诉用户这个页面干嘛的、字段怎么填 */
-  .page-help {
-    margin: 0 16px 12px; padding: 10px 12px; border: 1px solid var(--border);
-    border-radius: 8px; font-size: 12px; line-height: 1.75; color: var(--muted);
-  }
-  .page-help summary { cursor: pointer; color: var(--text); font-size: 13px; font-weight: 600; }
-  .page-help p { margin: 8px 0 0; }
-  .page-help ul { margin: 6px 0 0; padding-left: 18px; }
-  .page-help li { margin: 3px 0; }
-  .page-help b { color: var(--text); font-weight: 600; }
-  .cond-group { border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 10px; display: grid; gap: 8px; }
-  .cond-group-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
-  .cond-group-head span { margin-right: auto; }
-  .cond-row { display: flex; gap: 8px; align-items: center; }
-  .cond-row input, .cond-row select { font-size: 12px; }
-  .kvtable { width: 100%; border-collapse: collapse; font-size: 13px; }
-  .kvtable th { text-align: left; color: var(--muted); font-weight: 500; width: 130px; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  .kvtable td { padding: 7px 10px; border-bottom: 1px solid var(--border); word-break: break-word; }
-  .sys-tabs a span { margin-left: 4px; font-size: 11px; color: var(--muted); }
-  .sys-tabs a.active span { color: var(--accent); }
-  .rswitch { position: relative; display: inline-block; width: 34px; height: 18px; vertical-align: middle; }
-  .rswitch input { opacity: 0; width: 0; height: 0; }
-  .rswitch span { position: absolute; inset: 0; background: #3a3a3a; border-radius: 9px; transition: .15s; cursor: pointer; margin: 0; }
-  .rswitch span::before { content: ""; position: absolute; width: 14px; height: 14px; left: 2px; top: 2px; background: #bbb; border-radius: 50%; transition: .15s; }
-  .rswitch input:checked + span { background: rgba(102,217,168,.35); }
-  .rswitch input:checked + span::before { transform: translateX(16px); background: var(--ok); }
+/* 多选下拉 */
+.ms { position: relative; }
+.ms-btn {
+  width: 100%; height: var(--ctrl-h); justify-content: space-between;
+  background: var(--white); border: 1px solid var(--hairline); color: var(--ink);
+  border-radius: var(--r-md); padding: 0 12px; font-size: 13px; text-align: left;
+}
+.ms-btn:hover { background: var(--white); color: var(--ink); border-color: var(--shade-30); }
+.ms-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ms-btn::after { content: '▾'; color: var(--shade-60); font-size: 10px; flex: none; margin-left: 8px; }
+.ms-menu {
+  display: none; position: absolute; z-index: 40; top: calc(100% + 6px); left: 0; right: 0;
+  max-height: 240px; overflow: auto; padding: 6px;
+  background: var(--white); border: 1px solid var(--hairline); border-radius: var(--r-lg);
+  box-shadow: var(--shadow-lift);
+}
+.ms.open .ms-menu { display: block; }
+.ms-opt { display: flex; align-items: center; gap: 9px; padding: 7px 10px; margin: 0; border-radius: var(--r-md); font-size: 12.5px; color: var(--ink); cursor: pointer; }
+.ms-opt:hover { background: var(--paper-soft); }
+.ms-opt input { width: auto; }
+.ms-opt.muted { color: var(--shade-60); cursor: default; font-size: 12px; }
+
+/* 页面说明 */
+.page-help {
+  margin: 0 20px 16px; padding: 14px 16px;
+  border: 1px solid var(--hairline); border-radius: var(--r-lg);
+  font-size: 12px; line-height: 1.85; color: var(--shade-60); background: var(--paper);
+}
+.page-help summary { cursor: pointer; color: var(--ink); font-size: 12.5px; font-weight: 500; letter-spacing: .01em; }
+.page-help p { margin: 10px 0 0; }
+.page-help ul { margin: 8px 0 0; padding-left: 18px; }
+.page-help li { margin: 4px 0; }
+.page-help b { color: var(--ink); font-weight: 550; }
+.page-help code { background: var(--white); border: 1px solid var(--hairline); }
+
+/* 条件编辑器 */
+.cond-group { border: 1px solid var(--hairline); border-radius: var(--r-lg); padding: 12px; margin-bottom: 10px; display: grid; gap: 9px; background: var(--paper); }
+.cond-group-head { display: flex; align-items: center; gap: 8px; font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--shade-60); }
+.cond-group-head span { margin-right: auto; }
+.cond-row { display: flex; gap: 8px; align-items: center; }
+.cond-row input, .cond-row select { font-size: 12px; height: var(--ctrl-h-sm); min-height: var(--ctrl-h-sm); }
+.cond-k { flex: 1.1; } .cond-op { flex: .9; } .cond-sub { flex: 1.4; }
+
+/* 键值编辑器 */
+.kv-block { margin-bottom: 16px; }
+.kv-block > label { display: block; font-size: 10.5px; font-weight: 500; letter-spacing: .12em; text-transform: uppercase; color: var(--shade-60); margin-bottom: 8px; }
+.kv-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.kv-row input[data-kv="key"] { width: 210px; }
+.kv-row input[data-kv="value"] { flex: 1; min-width: 0; }
+.kv-eq { color: var(--shade-60); }
+.kv-list { display: grid; gap: 6px; }
+.kvtable { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.kvtable th { text-align: left; color: var(--shade-60); font-weight: 500; width: 140px; padding: 9px 12px; border-bottom: 1px solid var(--hairline-soft); vertical-align: top; text-transform: none; letter-spacing: 0; font-size: 11.5px; }
+.kvtable td { padding: 9px 12px; border-bottom: 1px solid var(--hairline-soft); word-break: break-word; }
+
+/* 应用路由编辑器 */
+.route-card { border: 1px solid var(--hairline); border-radius: var(--r-lg); padding: 14px; margin-bottom: 12px; background: var(--paper); }
+.route-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.route-num { font-size: 10.5px; font-weight: 500; letter-spacing: .14em; text-transform: uppercase; color: var(--shade-60); }
+.route-grid { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+.route-field { display: flex; flex-direction: column; gap: 5px; }
+.route-field.grow { flex: 1; min-width: 170px; }
+.route-field label { font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--shade-60); }
+.route-field input, .route-field select { min-width: 0; }
+.route-target { margin-top: 12px; }
+.route-target [data-rf-group] { display: none; }
+.route-target[data-mode="upstreams"] [data-rf-group="upstreams"] { display: block; }
+.route-target[data-mode="hostpath"] [data-rf-group="hostpath"] { display: block; }
+.route-target label { font-size: 11px; color: var(--shade-60); display: block; margin-bottom: 6px; }
+.route-target select[multiple] { width: 100%; min-height: 72px; padding: 8px; }
+.route-card .danger.sm { height: 26px; padding: 0 12px; font-size: 11px; }
+
+/* 转发规则表 */
+#app-upstreams, .up-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12.5px; }
+#app-upstreams th, .up-table th {
+  padding: 8px 10px; text-align: left; font-size: 10px; letter-spacing: .1em;
+  color: var(--shade-60); font-weight: 500; white-space: nowrap;
+  border-bottom: 1px solid var(--hairline); background: transparent;
+}
+#app-upstreams td, .up-table td { padding: 6px 10px; vertical-align: middle; border-bottom: 1px solid var(--hairline-soft); }
+.up-table tr:last-child td, #app-upstreams tr:last-child td { border-bottom: none; }
+#app-upstreams td input, #app-upstreams td select,
+.up-table input, .up-table select { width: 100%; min-width: 0; height: var(--ctrl-h-sm); min-height: var(--ctrl-h-sm); font-size: 12px; }
+#app-upstreams td input[type="checkbox"], .up-table input[type="checkbox"] { width: auto; }
+#app-upstreams td[data-f-cell="backup"] { text-align: center; }
+#app-upstreams td:last-child, .up-table td:last-child { width: 1%; white-space: nowrap; text-align: right; }
+.up-table .empty-row td { color: var(--shade-60); font-size: 11.5px; text-align: center; padding: 18px 10px; }
+
+.fw-sec { border: 1px solid var(--hairline); border-radius: var(--r-lg); overflow: hidden; margin-bottom: 6px; background: var(--white); }
+.fw-sec-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; padding: 12px 14px; background: var(--paper); border-bottom: 1px solid var(--hairline); }
+.fw-sec-head b { font-size: 12.5px; font-weight: 550; letter-spacing: .01em; }
+.fw-sec-head .hint { margin: 0; font-size: 11px; }
+.fw-sec-foot { padding: 10px 14px; }
+.fw-sec-body { padding: 14px; display: flex; flex-direction: column; gap: 16px; }
+.fw-group { display: flex; flex-direction: column; gap: 10px; }
+.fw-group-title { font-size: 10px; font-weight: 500; letter-spacing: .14em; text-transform: uppercase; color: var(--shade-60); padding-bottom: 8px; border-bottom: 1px solid var(--hairline-soft); }
+.fw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; align-items: end; }
+.fw-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.fw-label, .fw-field > label:not(.fw-check) { font-size: 11px; color: var(--shade-60); margin: 0; }
+.fw-field input:not([type="checkbox"]), .fw-field select { width: 100%; min-width: 0; height: var(--ctrl-h); }
+.fw-check {
+  display: flex; align-items: center; gap: 9px; min-height: var(--ctrl-h);
+  padding: 0 12px; margin: 0; font-size: 12px; color: var(--ink);
+  background: var(--white); border: 1px solid var(--hairline); border-radius: var(--r-md);
+  cursor: pointer; transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+.fw-check input { width: auto; margin: 0; flex: none; }
+.fw-check:hover { border-color: var(--shade-30); }
+.fw-check:has(input:checked) { border-color: var(--ink); }
+.fw-check:has(input:focus-visible) { box-shadow: 0 0 0 3px rgba(0,0,0,.07); }
+.fw-note { font-size: 11.5px; color: var(--shade-60); line-height: 1.6; }
+@media (max-width: 760px) { .fw-grid { grid-template-columns: 1fr; } }
+
+/* 开关 */
+.rswitch { position: relative; display: inline-block; width: 36px; height: 20px; vertical-align: middle; }
+.rswitch input { opacity: 0; width: 0; height: 0; }
+.rswitch span { position: absolute; inset: 0; background: var(--shade-30); border-radius: var(--r-pill); transition: .16s var(--ease); cursor: pointer; margin: 0; }
+.rswitch span::before { content: ""; position: absolute; width: 16px; height: 16px; left: 2px; top: 2px; background: var(--white); border-radius: 50%; transition: .16s var(--ease); box-shadow: 0 1px 2px rgba(0,0,0,.2); }
+.rswitch input:checked + span { background: var(--ink); }
+.rswitch input:checked + span::before { transform: translateX(16px); }
+
+/* ============================ 域名转发拓扑 ============================ */
+.vh-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(146px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.vh-kpi { background: var(--white); border: 1px solid var(--hairline); border-radius: var(--r-lg); padding: 14px 16px; box-shadow: var(--shadow-paper); }
+.vh-kpi span { display: block; font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--shade-60); }
+.vh-kpi b { display: block; margin-top: 5px; font-family: var(--font-display); font-size: 26px; font-weight: 300; font-variant-numeric: tabular-nums; }
+.vh-kpi b small { font-size: 11px; color: var(--shade-60); font-weight: 400; margin-left: 4px; font-family: var(--font-ui); }
+.vh-port { border: 1px solid var(--hairline); border-radius: var(--r-lg); margin-bottom: 14px; overflow: hidden; background: var(--white); }
+.vh-port-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 14px 18px; background: var(--paper); border-bottom: 1px solid var(--hairline); }
+.vh-port-num { font-family: var(--font-display); font-size: 22px; font-weight: 300; font-variant-numeric: tabular-nums; }
+.vh-port-num small { font-size: 10px; color: var(--shade-60); font-weight: 400; margin-left: 6px; letter-spacing: .1em; text-transform: uppercase; font-family: var(--font-ui); }
+.vh-port-head .tag { white-space: nowrap; }
+.vh-port-warn { width: 100%; color: var(--warn); font-size: 11.5px; }
+.vh-flow { padding: 12px 18px 6px; font-size: 11.5px; color: var(--shade-60); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vh-flow code { color: var(--ink); }
+.vh-flow .arw { color: var(--shade-60); }
+.vh-entry {
+  display: grid; grid-template-columns: minmax(170px, 1.4fr) minmax(110px, .9fr) minmax(150px, 1.3fr) minmax(130px, .9fr);
+  gap: 8px; padding: 11px 18px; border-top: 1px solid var(--hairline-soft); align-items: center; font-size: 12.5px;
+}
+.vh-entry:first-of-type { border-top: none; }
+.vh-entry .vh-host { font-weight: 550; word-break: break-all; }
+.vh-entry .vh-host small { display: inline-block; margin-left: 6px; font-weight: 400; color: var(--shade-60); font-size: 10.5px; }
+.vh-entry .sub { color: var(--shade-60); font-size: 11.5px; word-break: break-all; }
+.vh-entry code { word-break: break-all; background: transparent; padding: 0; }
+@media (max-width: 940px) { .vh-entry { grid-template-columns: 1fr 1fr; } }
+.vh-share {
+  display: inline-block; margin-left: 8px; padding: 1px 9px;
+  border-radius: var(--r-pill); background: var(--pistachio); color: var(--ink);
+  font-size: 10px; font-weight: 500; letter-spacing: .06em;
+}
+
+/* ============================ 防护大屏（电影轨） ============================ */
+.screen-overlay { position: fixed; inset: 0; z-index: 60; display: none; overflow: auto; background: var(--night); }
+.screen-overlay.show { display: block; }
+.screen-shell {
+  --sc-bg: #000000;
+  --sc-card: #0a0a0a;
+  --sc-card-2: #111318;
+  --sc-border: #1e2c31;
+  --sc-text: #ffffff;
+  --sc-muted: #a1a1aa;
+  --sc-accent: #ffffff;
+  --sc-red: #e0684f;
+  --sc-green: #99b3ad;
+  --sc-grid: rgba(255,255,255,.07);
+  min-height: 100vh; color: var(--sc-text); background: var(--sc-bg);
+  padding: 24px 32px 32px; display: flex; flex-direction: column; gap: 16px;
+}
+.screen-head {
+  display: flex; justify-content: space-between; align-items: flex-end; gap: 20px;
+  border-bottom: 1px solid var(--sc-border); padding-bottom: 16px;
+}
+.screen-title {
+  font-family: var(--font-display); font-weight: 330;
+  font-size: clamp(32px, 4vw, 55px); line-height: 1.14; letter-spacing: .01em;
+  cursor: text;
+}
+.screen-sub {
+  font-size: 11px; letter-spacing: .18em; text-transform: uppercase;
+  color: var(--sc-muted); margin-top: 10px;
+}
+.screen-tools { display: flex; gap: 8px; flex-wrap: wrap; }
+.screen-tools button {
+  background: transparent; border: 1px solid rgba(255,255,255,.55); color: #fff;
+  font-size: 11.5px; height: 32px; padding: 0 16px; border-radius: var(--r-pill);
+}
+.screen-tools button:hover { background: #fff; color: #000; border-color: #fff; }
+
+.screen-kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; }
+.screen-kpis .skpi {
+  background: var(--sc-card); border: 1px solid var(--sc-border);
+  border-radius: var(--r-lg); padding: 18px 20px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.04);
+}
+.screen-kpis .skpi-label { font-size: 10px; letter-spacing: .16em; text-transform: uppercase; color: var(--sc-muted); }
+.screen-kpis .skpi-value {
+  font-family: var(--font-display); font-weight: 300;
+  font-size: 38px; line-height: 1.05; margin-top: 8px;
+  font-variant-numeric: tabular-nums; color: #fff;
+}
+.screen-kpis .skpi.hot .skpi-value { color: var(--sc-red); }
+.screen-kpis .skpi.green .skpi-value { color: var(--sc-green); }
+
+.screen-row { display: grid; gap: 14px; }
+.screen-row.main { grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); }
+.screen-row.split3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr); }
+
+.screen-shell .dcard { background: var(--sc-card); border-color: var(--sc-border); box-shadow: none; }
+.screen-shell .dcard > header { border-color: var(--sc-border); }
+.screen-shell .dcard > header h2 { color: var(--sc-text); font-weight: 400; letter-spacing: .04em; }
+.screen-shell .chart-svg .grid { stroke: var(--sc-grid); }
+.screen-shell .chart-svg .axis { fill: var(--sc-muted); }
+.screen-shell .chart-legend { color: var(--sc-muted); }
+.screen-shell .empty { color: var(--sc-muted); }
+.screen-shell .darktable th { background: transparent; color: var(--sc-muted); border-color: var(--sc-border); }
+.screen-shell .darktable td { color: #fff; border-color: var(--sc-border); }
+.screen-shell .darktable tbody tr:hover { background: #111318; }
+.screen-shell .darktable .geo { color: var(--sc-muted); }
+.screen-shell .rankrow .nm { color: #fff; }
+.screen-shell .rankrow .nm-sub { color: var(--sc-muted); }
+.screen-shell .rankrow .track { background: #1c1f22; }
+.screen-shell .rankrow .fill { background: #fff; }
+.screen-shell .rankrow .num { color: #fff; }
+.screen-shell .rank-h { color: var(--sc-muted); }
+.screen-shell .donut-num { fill: #fff; }
+.screen-shell .donut-label { fill: var(--sc-muted); }
+.screen-shell .legendrow { color: #fff; }
+.screen-shell .legendrow .num, .screen-shell .legendrow .pct { color: var(--sc-muted); }
+.screen-shell .seg { background: #111318; border-color: var(--sc-border); }
+.screen-shell .seg button { color: var(--sc-muted); }
+.screen-shell .seg button:hover { color: #fff; }
+.screen-shell .seg button.on { background: #fff; color: #000; }
+.screen-shell .seg button.on:hover { color: #000; }
+.screen-shell .map-land { fill: #14181b; stroke: #1e2c31; }
+.screen-shell .geo-point { fill: #fff; opacity: .8; }
+.screen-shell .geo-point.hot { fill: var(--sc-red); }
+.screen-shell .map-note { background: rgba(0,0,0,.55); color: var(--sc-muted); }
+.screen-shell .map-badge { color: var(--sc-muted); }
+.screen-shell .map-tip { background: #0a0a0a; border-color: var(--sc-border); color: var(--sc-muted); box-shadow: 0 12px 32px rgba(0,0,0,.6); }
+.screen-shell .map-tip .t1 { color: #fff; }
+.screen-shell .map-tip .t2 { color: var(--sc-muted); }
+.screen-shell .map-tip .t2 b { color: #fff; }
+.screen-shell .scs-box { fill: rgba(0,0,0,.35); stroke: #2a3a40; }
+.screen-shell .scs-line { stroke: #35505a; }
+.screen-shell .scs-dot { fill: #4a6570; }
+.screen-shell .scs-label { fill: #6b7f88; }
+
+/* 大屏浅色主题 = 浅色事务轨（aloe 在这里才出场） */
+.screen-shell.light {
+  --sc-bg: #fbfbf5;
+  --sc-card: #ffffff;
+  --sc-card-2: #f5f4ec;
+  --sc-border: #e4e4e7;
+  --sc-text: #000000;
+  --sc-muted: #71717a;
+  --sc-accent: #000000;
+  --sc-red: #992e19;
+  --sc-green: #1f6b4c;
+  --sc-grid: rgba(0,0,0,.07);
+  background: var(--sc-bg); color: var(--sc-text);
+}
+.screen-shell.light .screen-head { border-color: var(--sc-border); }
+.screen-shell.light .screen-tools button { border-color: #000; color: #000; }
+.screen-shell.light .screen-tools button:hover { background: #000; color: #fff; }
+.screen-shell.light .skpi { box-shadow: var(--shadow-paper); }
+.screen-shell.light .dcard { box-shadow: var(--shadow-paper); }
+.screen-shell.light .seg { background: var(--paper-soft); border-color: var(--hairline); }
+.screen-shell.light .seg button { color: var(--shade-60); }
+.screen-shell.light .seg button:hover { color: #000; }
+.screen-shell.light .darktable tbody tr:hover { background: var(--paper-soft); }
+.screen-shell.light .chart-legend, .screen-shell.light .rank-h { color: var(--shade-60); }
+.screen-shell.light .skpi-label { color: var(--shade-60); }
+.screen-shell.light .empty { color: var(--shade-60); }
+.screen-shell.light .seg button.on { background: #000; color: #fff; }
+.screen-shell.light .map-land { fill: var(--paper-soft); stroke: var(--hairline); }
+.screen-shell.light .geo-point { fill: #000; }
+.screen-shell.light .geo-point.hot { fill: var(--ember); }
+.screen-shell.light .map-tip { background: #fff; border-color: var(--hairline); box-shadow: var(--shadow-lift); }
+.screen-shell.light .map-tip .t1 { color: #000; }
+.screen-shell.light .map-tip .t2 { color: var(--shade-60); }
+.screen-shell.light .map-tip .t2 b { color: #000; }
+.screen-shell.light .map-note { background: rgba(251,251,245,.8); }
+.screen-shell.light .rankrow .track { background: var(--paper-soft); }
+.screen-shell.light .rankrow .fill { background: #000; }
+.screen-shell.light .donut-num { fill: #000; }
+.screen-shell.light .legendrow { color: #000; }
+.screen-shell.light .scs-box { fill: rgba(251,251,245,.55); stroke: var(--shade-30); }
+.screen-shell.light .scs-line { stroke: var(--shade-40); }
+.screen-shell.light .scs-dot { fill: var(--shade-60); }
+.screen-shell.light .scs-label { fill: var(--shade-60); }
+@media (max-width: 1180px) {
+  .screen-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .screen-row.main, .screen-row.split3 { grid-template-columns: 1fr; }
+}
+
+/* ============================ 登录（电影轨） ============================ */
+body.logged-out { background: var(--night); }
+body.logged-out .app { display: none; }
+
+.login-hero { display: none; }
+body.logged-out .login-hero {
+  display: block; position: fixed; left: 7vw; top: 50%; transform: translateY(-50%);
+  width: min(38vw, 540px); color: #fff; z-index: 20; pointer-events: none;
+}
+.login-hero-eyebrow {
+  font-size: 10.5px; font-weight: 500; letter-spacing: .3em; text-transform: uppercase;
+  color: var(--link-cool-1);
+}
+.login-hero-title {
+  font-family: var(--font-display); font-weight: 330;
+  font-size: clamp(56px, 8.4vw, 96px); line-height: 1; letter-spacing: .025em;
+  margin-top: 22px;
+}
+.login-hero-sub { margin-top: 26px; font-size: 14px; color: #fff; opacity: .82; letter-spacing: .02em; }
+.login-hero-rule { margin-top: 28px; width: 64px; height: 1px; background: rgba(255,255,255,.4); }
+.login-hero-meta { margin-top: 20px; font-size: 11.5px; letter-spacing: .12em; color: var(--link-cool-3); }
+
+/* 登录时遮罩必须透明：黑色由 body 提供，否则会把左侧展示级标题盖死 */
+body.logged-out .modal-mask { background: transparent; backdrop-filter: none; }
+body.logged-out #login-modal .modal {
+  top: 50%; left: calc(50% + min(16vw, 220px)); transform: translate(-50%, -50%);
+  width: min(420px, 92vw);
+  background: var(--night-elevated); border: 1px solid var(--night-hairline);
+  color: #fff; border-radius: var(--r-xl);
+  box-shadow: 0 40px 80px -40px rgba(0,0,0,.9);
+}
+body.logged-out #login-modal .modal header { border-color: var(--night-hairline); }
+body.logged-out #login-modal .modal header h2 { color: #fff; font-size: 24px; font-weight: 330; }
+body.logged-out #login-modal label { color: var(--link-cool-3); }
+body.logged-out #login-modal input {
+  background: #000; border-color: var(--night-hairline); color: #fff; border-radius: var(--r-md);
+}
+body.logged-out #login-modal input:focus { border-color: #fff; box-shadow: 0 0 0 3px rgba(255,255,255,.12); }
+body.logged-out #login-modal .sub, body.logged-out #login-modal .login-hint { color: var(--shade-60); }
+body.logged-out #login-modal b { color: #fff; }
+body.logged-out #login-modal button {
+  background: transparent; border-color: rgba(255,255,255,.45); color: #fff;
+}
+body.logged-out #login-modal button:hover { background: #fff; color: #000; border-color: #fff; }
+body.logged-out #login-modal button.primary { background: #fff; color: #000; border-color: #fff; font-weight: 500; }
+body.logged-out #login-modal button.primary:hover { background: var(--shade-30); border-color: var(--shade-30); color: #000; }
+body.logged-out #login-modal code { background: transparent; color: #fff; }
+body.logged-out #login-modal #login-error,
+body.logged-out #login-modal #bind-error { color: #e0684f !important; }
+@media (max-width: 1240px) {
+  body.logged-out .login-hero { display: none; }
+  body.logged-out #login-modal .modal { left: 50%; }
+}
+
+/* ============================ 滚动条 ============================ */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--shade-30); border-radius: var(--r-pill); border: 3px solid var(--paper); }
+::-webkit-scrollbar-thumb:hover { background: var(--shade-40); }
+::-webkit-scrollbar-track { background: transparent; }
+.screen-shell::-webkit-scrollbar-thumb { background: #2b2b2b; border-color: #000; }
+
+/* ============================ 打印 ============================ */
+@media print {
+  .sidebar, .topbar, .toolbar { display: none; }
+  body { background: #fff; }
+  section.card { box-shadow: none; }
+}
+
+/* ============================ 小屏落位 ============================ */
+input, select, textarea { min-width: 0; }
+@media (max-width: 1080px) { .sidebar { width: 210px; } }
+@media (max-width: 860px) {
+  .app { flex-direction: column; }
+  .sidebar { width: 100%; flex: none; border-right: 0; border-bottom: 1px solid var(--hairline); }
+  .brand { padding: 14px 18px 12px; border-bottom: 0; }
+  .nav { display: flex; gap: 2px; overflow-x: auto; padding: 0 12px 12px; flex: none; }
+  .nav-group { display: flex; flex-direction: column; padding: 0 6px 0 0; }
+  .nav-title { display: none; }
+  .nav { flex-wrap: nowrap; }
+  .nav-group { flex-direction: row; }
+  .nav a { margin: 0 2px; white-space: nowrap; }
+  .topbar { height: 56px; padding: 0 16px; position: static; }
+  .topbar h1 { font-size: 17px; }
+  .content { padding: 16px 16px 48px; }
+}
+@media (max-width: 720px) {
+  .stats-cols.two, .stats-cols.three, .stats-cols.wide-left,
+  .stats-cols.maprow, .stats-cols.report-cols, .kpi-grid { grid-template-columns: minmax(0, 1fr); }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .toolbar input:not([type="checkbox"]):not([type="radio"]),
+  .filters input, .filters select, .stats-filters input, .stats-filters select { min-width: 0; width: 100%; }
+  .modal { width: 96vw; }
+}
+@media (max-width: 460px) { .kpi-grid { grid-template-columns: 1fr; } }
+@media (max-width: 860px) {
+  .topbar .meta button, button, .filters button, .stats-filters button { height: 44px; }
+  input, select { min-height: 44px; }
+  .nav a { padding: 10px 16px; }
+  .app-card-actions button, .chip { height: auto; }
+}
+
 </style>
 </head>
 <body>
+
+<!-- 登录页的“电影轨”版面：黑画布 + 细字重展示级标题（登录后不显示） -->
+<div class="login-hero" aria-hidden="true">
+  <div class="login-hero-eyebrow">Home Web Application Firewall</div>
+  <div class="login-hero-title">HomeWAF</div>
+  <div class="login-hero-sub">家用 Web 应用防火墙 · 单二进制 / 反向代理 / 多域名</div>
+  <div class="login-hero-rule"></div>
+  <div class="login-hero-meta">检测规则 · 人机验证 · CC 防护 · 规则订阅</div>
+</div>
 <div class="app">
 
   <aside class="sidebar">
@@ -955,7 +1221,7 @@
       <div class="msg" id="msg"></div>
 
       <!-- 首次登录引导：仍用初始密码 / 未绑定动态口令 -->
-      <div id="security-banner" style="display:none;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 14px;margin-bottom:16px;border-radius:8px;font-size:13px;background:rgba(227,179,65,.12);color:var(--warn);border:1px solid #5a4a1f">
+      <div id="security-banner" class="security-banner" style="display:none">
         <span id="security-banner-text" style="flex:1;min-width:220px"></span>
         <button type="button" id="banner-pwd-btn" onclick="openPasswordModal()" style="display:none">修改密码</button>
         <button type="button" id="banner-totp-btn" onclick="openTotpBind()" style="display:none">绑定动态口令</button>
@@ -991,7 +1257,7 @@
               <section class="dcard">
                 <header>
                   <h2>请求与拦截趋势</h2>
-                  <span class="chart-legend"><span><i style="background:#4a9eda"></i>请求</span><span><i style="background:#f06a6a"></i>拦截</span></span>
+                  <span class="chart-legend"><span><i style="background:#000000"></i>请求</span><span><i style="background:#b3492f"></i>拦截</span></span>
                 </header>
                 <div class="chart" id="traffic-trend"></div>
               </section>
@@ -1015,7 +1281,7 @@
                     <button data-region="cn">中国</button>
                   </div>
                   <div class="seg" id="map-style">
-                    <button data-style="arc" class="on">连线</button>
+                    <button data-style="arc" class="on">飞线</button>
                     <button data-style="flat">平面</button>
                     <button data-style="globe">地球</button>
                   </div>
@@ -1210,7 +1476,7 @@
           <section class="dcard">
             <header>
               <h2>攻击趋势</h2>
-              <span class="chart-legend"><span><i style="background:#f06a6a"></i>拦截</span><span><i style="background:#4a9eda"></i>全部事件</span></span>
+              <span class="chart-legend"><span><i style="background:#b3492f"></i>拦截</span><span><i style="background:#000000"></i>全部事件</span></span>
             </header>
             <div class="chart" id="attack-trend"></div>
           </section>
@@ -1242,6 +1508,14 @@
           <header>
             <h2>黑白名单</h2>
             <div class="filters">
+              <label class="row" style="margin:0;gap:6px;align-items:center"
+                     title="blacklist：未命中任何规则时放行；whitelist：只放行白名单与内网，其余全拒">
+                <span class="sub" style="margin:0">默认策略</span>
+                <select id="acl-mode" onchange="setAclMode(this.value)">
+                  <option value="blacklist">黑名单模式</option>
+                  <option value="whitelist">白名单模式</option>
+                </select>
+              </label>
               <input id="rule-q" placeholder="搜索名称 / 条件 / 应用" style="min-width:200px"
                      oninput="renderRules()">
               <button class="primary" onclick="showRuleForm()">+ 新建规则</button>
@@ -1259,7 +1533,8 @@
               不做内容特征匹配、不参与计分。适合「只让内网访问后台」「拉黑某个来源」这类按来源或入口做的管控。
             </p>
             <ul>
-              <li><b>规则类型</b>：白名单 = 命中直接放行，<b>并跳过后续所有检测与封禁</b>；黑名单 = 命中直接拦截；人机验证 = 要求过验证；仅记录 = 只记事件不拦。</li>
+              <li><b>规则类型</b>：白名单 = 命中直接放行，<b>并跳过后续所有检测与封禁</b>；黑名单 = 命中直接拦截；<b>硬封</b> = 命中直接拒绝，<b>优先级高于白名单</b>（用于失陷主机、正在打的攻击源）；人机验证 = 要求过验证；仅记录 = 只记事件不拦。</li>
+              <li><b>判定顺序</b>：硬封（<code>acl.rules</code> 的 <code>action: block</code> 在路由前就拒绝；本页选「硬封」则在白名单之前拒绝）→ 白名单 → 黑名单 → 内网网段 → 订阅黑名单 → 路由与内容检测。全部未命中时由 <code>acl.mode</code> 决定：<code>blacklist</code> 放行，<code>whitelist</code> 只放行白名单与内网——不想维护黑名单就把右上角模式切到白名单。</li>
               <li><b>匹配方式</b>：任意 = 满足任一个条件组即可；全部 = 所有条件组都要满足；<b>组内多个条件始终是「且」</b>。</li>
               <li><b>生效应用</b>：可多选，不选 = 对所有应用生效。</li>
               <li><b>匹配条件</b>：字段 + 运算符 + 值。IP 组来自「订阅源」里类型为 IP 组的订阅。</li>
@@ -1615,11 +1890,11 @@
     <div class="screen-kpis" id="screen-kpis"></div>
     <div class="screen-row main">
       <section class="dcard screen-card">
-        <header><h2>30 天访问与拦截趋势</h2><span class="chart-legend"><span><i style="background:#38d6ff"></i>请求</span><span><i style="background:#ff6b81"></i>拦截</span></span></header>
+        <header><h2>30 天访问与拦截趋势</h2><span class="chart-legend"><span><i style="background:#ffffff"></i>请求</span><span><i style="background:#e0684f"></i>拦截</span></span></header>
         <div class="chart" id="screen-trend"></div>
       </section>
       <section class="dcard screen-card">
-        <header><h2>实时 QPS（最近 60 秒）</h2><span class="chart-legend"><span><i style="background:#35e0a1"></i>每秒请求</span></span></header>
+        <header><h2>实时 QPS（最近 60 秒）</h2><span class="chart-legend"><span><i style="background:#99b3ad"></i>每秒请求</span></span></header>
         <div class="chart" id="screen-ops"></div>
       </section>
     </div>
@@ -1628,7 +1903,7 @@
         <header>
           <h2>访问来源地图（24 小时）</h2>
           <div class="seg" id="screen-map-style">
-            <button data-style="arc" class="on">连线</button>
+            <button data-style="arc" class="on">飞线</button>
             <button data-style="flat">平面</button>
             <button data-style="globe">地球</button>
           </div>
@@ -1665,6 +1940,7 @@
           <div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap">
             <label class="row" style="margin:0"><input type="radio" name="rule-action" value="0"> 白名单（放行）</label>
             <label class="row" style="margin:0"><input type="radio" name="rule-action" value="1" checked> 黑名单（拦截）</label>
+            <label class="row" style="margin:0" title="优先级高于白名单：命中即拒绝，白名单也救不了"><input type="radio" name="rule-action" value="4"> 硬封（直接拒绝）</label>
             <label class="row" style="margin:0"><input type="radio" name="rule-action" value="2"> 人机验证</label>
             <label class="row" style="margin:0"><input type="radio" name="rule-action" value="3"> 仅记录</label>
           </div>
@@ -1846,6 +2122,8 @@ const api = async (path, opts = {}) => {
 function showLogin(msg) {
   const el = document.getElementById('login-modal');
   if (!el) return;
+  // 隐藏管理台骨架，只留登录框
+  document.body.classList.add('logged-out');
   const form = document.getElementById('login-form');
   const panel = document.getElementById('bind-panel');
   if (form) form.style.display = '';
@@ -2228,8 +2506,12 @@ const CAT_LABELS = {
   bruteforce: '暴力破解', sensitive_leak: '敏感信息', custom: '自定义', cc: 'CC 限流', other: '其他',
 };
 const catLabel = (n) => CAT_LABELS[n] || n;
-const S_COLORS = ['#4a9eda', '#f06a6a', '#3ddc97', '#e3b341', '#a371f7', '#48c9b0', '#eb6f92', '#8b949e'];
-const SC_COLORS = ['#38d6ff', '#ff6b81', '#35e0a1', '#ffd166', '#b388ff', '#4fc3f7', '#ff8fab', '#8aa4b8'];
+// 图表配色：与 CSS 令牌同源（浅色轨只用墨黑 / 灰阶 / 一个绿系 / 一个 ember，深轨用白 + link-mint + ember）
+const C_INK = '#000000', C_BLOCK = '#b3492f', C_SAGE = '#1f6b4c', C_AMBER = '#7a5b12',
+      C_GREY = '#a1a1aa', C_SLATE = '#52525b';
+const SC_INK = '#ffffff', SC_BLOCK = '#e0684f', SC_MINT = '#99b3ad';
+const S_COLORS = [C_INK, C_SAGE, C_BLOCK, C_AMBER, C_SLATE, '#4f7f6d', '#8a7050', C_GREY];
+const SC_COLORS = [SC_INK, SC_MINT, SC_BLOCK, '#d4d4d8', '#7f8f8c', '#c9a17a', C_GREY, C_SLATE];
 
 const fmtNum = (n) => Number(n ?? 0).toLocaleString('zh-CN');
 const fmtPct = (v, digits = 2) => `${(Number(v) || 0).toFixed(digits)}%`;
@@ -2242,13 +2524,24 @@ const rangeLabel = (r) => ({ 3600: '最近 1 小时', 21600: '最近 6 小时', 
 // ---------- 数字滚动 ----------
 function countUp(el, target, opts = {}) {
   if (!el) return;
-  const dur = 720, from = 0, decimals = opts.decimals || 0, suffix = opts.suffix || '';
+  const decimals = opts.decimals || 0, suffix = opts.suffix || '';
+  const fmt = (v) => (decimals ? v.toFixed(decimals) : Math.round(v).toLocaleString('zh-CN')) + suffix;
+  // 记住上次值，从旧值滚到新值；轮询刷新不再从 0 重播（避免数字反复翻滚的廉价感）
+  const prev = el._lastValue ?? 0;
+  el._lastValue = target;
+  // 尊重系统「减少动态效果」偏好：直接落到目标值，不做动画
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    el.textContent = fmt(target);
+    return;
+  }
+  // 值没变就不动，纯刷新不闪
+  if (prev === target) { el.textContent = fmt(target); return; }
+  const from = prev, dur = 420;
   const start = performance.now();
   const step = (now) => {
     const p = Math.min(1, (now - start) / dur);
     const ease = 1 - Math.pow(1 - p, 3);
-    const v = from + (target - from) * ease;
-    el.textContent = (decimals ? v.toFixed(decimals) : Math.round(v).toLocaleString('zh-CN')) + suffix;
+    el.textContent = fmt(from + (target - from) * ease);
     if (p < 1) requestAnimationFrame(step);
   };
   requestAnimationFrame(step);
@@ -2256,13 +2549,24 @@ function countUp(el, target, opts = {}) {
 
 function renderKpis(el, items) {
   if (!el) return;
-  el.innerHTML = items.map((it, i) => `<div class="kpi ${it.cls || ''}">
-    <div class="kpi-label">${esc(it.label)}</div>
-    <div class="kpi-value" id="${el.id}-v${i}">0</div>
-    <div class="kpi-sub">${esc(it.sub || '')}</div>
-  </div>`).join('');
-  items.forEach((it, i) => countUp(document.getElementById(`${el.id}-v${i}`), it.value || 0,
-    { decimals: it.decimals || 0, suffix: it.suffix || '' }));
+  // 增量更新：结构（label 数量与顺序）不变时复用 DOM，只更新 value/sub，
+  // 不重建 innerHTML——避免轮询时整块闪烁 + countUp 的 _lastValue 丢失导致从 0 重播。
+  const sig = items.map(it => (it.cls || '') + '|' + it.label).join('\x1f');
+  if (el._kpiSig !== sig) {
+    el._kpiSig = sig;
+    el.innerHTML = items.map((it, i) => `<div class="kpi ${it.cls || ''}">
+      <div class="kpi-label">${esc(it.label)}</div>
+      <div class="kpi-value">0</div>
+      <div class="kpi-sub"></div>
+    </div>`).join('');
+  }
+  items.forEach((it, i) => {
+    const card = el.children[i];
+    if (!card) return;
+    countUp(card.querySelector('.kpi-value'), it.value || 0, { decimals: it.decimals || 0, suffix: it.suffix || '' });
+    const sub = card.querySelector('.kpi-sub');
+    if (sub) sub.textContent = it.sub || '';
+  });
 }
 
 // ---------- 图表 ----------
@@ -2478,7 +2782,6 @@ function syncMapChrome(el, geo) {
 }
 
 function mapHtml(region, geo, hot, style) {
-  if (style === 'globe') return `<canvas class="globe-canvas"></canvas>${mapNotes(geo)}`;
   if (style === 'arc') return `<canvas class="arc-canvas"></canvas>${mapNotes(geo)}`;
   const cfg = mapConfig(region);
   const base = mapDots(region);
@@ -2507,203 +2810,6 @@ const GLOBE_LAND_DOTS = (() => {
   }
   return out;
 })();
-const GLOBE_RAD = Math.PI / 180;
-const GLOBES = {};
-
-function createGlobe(canvas, region, geo, hot) {
-  const ctx = canvas.getContext('2d');
-  const st = {
-    region, geo, hot: !!hot,
-    // 地球初始朝向：中国视角时让东经 104° 正对屏幕
-    rot: region === 'cn' ? 104 : 20,
-    tilt: 0.34, drag: null, last: 0, raf: 0, W: 0, H: 0, dpr: 0,
-  };
-
-  const isLight = () => {
-    const shell = canvas.closest('.screen-shell');
-    return !!(shell && shell.classList.contains('light'));
-  };
-  const palette = () => (isLight()
-    ? { oceanIn: '#f6f1ea', oceanOut: '#cdc2b5', land: 'rgba(154,128,106,.62)',
-        grid: 'rgba(96,74,58,.10)', rim: 'rgba(130,98,74,.28)', glow: 'rgba(247,208,164,.42)' }
-    : { oceanIn: '#142435', oceanOut: '#060a10', land: 'rgba(122,170,226,.62)',
-        grid: 'rgba(112,192,255,.10)', rim: 'rgba(92,202,255,.38)', glow: 'rgba(56,214,255,.30)' });
-
-  function fit() {
-    const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || 520;
-    const h = canvas.clientHeight || 300;
-    if (st.W !== w || st.H !== h || st.dpr !== dpr) {
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      st.W = w; st.H = h; st.dpr = dpr;
-    }
-    return { W: st.W, H: st.H };
-  }
-
-  function project(lon, lat) {
-    const la = lat * GLOBE_RAD, lo = (lon - st.rot) * GLOBE_RAD;
-    const cl = Math.cos(la);
-    const x = cl * Math.sin(lo);
-    const y = Math.sin(la);
-    const z = cl * Math.cos(lo);
-    const ct = Math.cos(st.tilt), stl = Math.sin(st.tilt);
-    return { x, y: y * ct - z * stl, z: y * stl + z * ct };
-  }
-
-  function meridian(lon, cx, cy, R) {
-    ctx.beginPath();
-    let pen = false;
-    for (let lat = -90; lat <= 90; lat += 3) {
-      const p = project(lon, lat);
-      if (p.z <= 0) { pen = false; continue; }
-      const x = cx + p.x * R, y = cy + p.y * R;
-      if (pen) ctx.lineTo(x, y); else { ctx.moveTo(x, y); pen = true; }
-    }
-    ctx.stroke();
-  }
-
-  function parallel(lat, cx, cy, R) {
-    ctx.beginPath();
-    let pen = false;
-    for (let lon = -180; lon <= 180; lon += 3) {
-      const p = project(lon, lat);
-      if (p.z <= 0) { pen = false; continue; }
-      const x = cx + p.x * R, y = cy + p.y * R;
-      if (pen) ctx.lineTo(x, y); else { ctx.moveTo(x, y); pen = true; }
-    }
-    ctx.stroke();
-  }
-
-  function draw(ts) {
-    const { W, H } = fit();
-    const cx = W / 2, cy = H / 2;
-    const R = Math.min(W, H) / 2 - 10;
-    const c = palette();
-    const TAU = Math.PI * 2;
-    ctx.clearRect(0, 0, W, H);
-
-    // 外发光
-    let g = ctx.createRadialGradient(cx, cy, R * 0.78, cx, cy, R * 1.34);
-    g.addColorStop(0, c.glow);
-    g.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = g;
-    ctx.beginPath(); ctx.arc(cx, cy, R * 1.34, 0, TAU); ctx.fill();
-
-    // 球体
-    g = ctx.createRadialGradient(cx - R * 0.36, cy - R * 0.42, R * 0.05, cx, cy, R * 1.12);
-    g.addColorStop(0, c.oceanIn);
-    g.addColorStop(1, c.oceanOut);
-    ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.fillStyle = g; ctx.fill();
-
-    ctx.save();
-    ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.clip();
-
-    // 经纬网
-    ctx.strokeStyle = c.grid;
-    ctx.lineWidth = 0.8;
-    for (let lon = -180; lon < 180; lon += 30) meridian(lon, cx, cy, R);
-    for (let lat = -60; lat <= 60; lat += 30) parallel(lat, cx, cy, R);
-
-    // 陆地点阵
-    ctx.fillStyle = c.land;
-    for (const [lon, lat] of GLOBE_LAND_DOTS) {
-      const p = project(lon, lat);
-      if (p.z <= 0.02) continue;
-      const s = 0.85 + 1.5 * p.z;
-      ctx.fillRect(cx + p.x * R - s / 2, cy + p.y * R - s / 2, s, s);
-    }
-
-    // 来源点：发光 + 脉冲圈
-    const pts = (st.geo && st.geo.points) || [];
-    const max = Math.max(1, ...pts.map(p => p.count || 1));
-    const phase = (ts % 2400) / 2400;
-    for (const p of pts) {
-      const pr = project(p.longitude, p.latitude);
-      if (pr.z <= 0.02) continue;
-      const x = cx + pr.x * R, y = cy + pr.y * R;
-      const base = 2 + Math.sqrt((p.count || 1) / max) * 3.5;
-      const rgb = st.hot ? '255,107,129' : '56,214,255';
-      const halo = ctx.createRadialGradient(x, y, 0, x, y, base * 3.4);
-      halo.addColorStop(0, `rgba(${rgb},${0.30 + 0.30 * pr.z})`);
-      halo.addColorStop(1, `rgba(${rgb},0)`);
-      ctx.fillStyle = halo;
-      ctx.beginPath(); ctx.arc(x, y, base * 3.4, 0, TAU); ctx.fill();
-      ctx.fillStyle = `rgba(${rgb},${0.55 + 0.45 * pr.z})`;
-      ctx.beginPath(); ctx.arc(x, y, base * (0.65 + 0.35 * pr.z), 0, TAU); ctx.fill();
-      ctx.strokeStyle = `rgba(${rgb},${0.55 * (1 - phase) * pr.z})`;
-      ctx.lineWidth = 1.2;
-      ctx.beginPath(); ctx.arc(x, y, base * (1.8 + 3.4 * phase), 0, TAU); ctx.stroke();
-    }
-    ctx.restore();
-
-    // 边缘轮廓
-    ctx.strokeStyle = c.rim;
-    ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.arc(cx, cy, R - 0.5, 0, TAU); ctx.stroke();
-  }
-
-  function frame(ts) {
-    st.raf = 0;
-    // 页面切走 / 元素被替换时停止，避免后台空转
-    if (!canvas.isConnected || canvas.offsetParent === null) return;
-    const dt = st.last ? Math.min(0.06, (ts - st.last) / 1000) : 0;
-    st.last = ts;
-    if (!st.drag) st.rot = (st.rot + dt * 6) % 360;
-    draw(ts);
-    st.raf = requestAnimationFrame(frame);
-  }
-
-  function resume() {
-    if (!st.raf && canvas.isConnected) {
-      st.last = 0;
-      st.raf = requestAnimationFrame(frame);
-    }
-  }
-
-  canvas.addEventListener('pointerdown', (e) => {
-    st.drag = { x: e.clientX };
-    if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
-  });
-  canvas.addEventListener('pointermove', (e) => {
-    if (!st.drag) return;
-    st.rot = (st.rot - (e.clientX - st.drag.x) * 0.35) % 360;
-    st.drag.x = e.clientX;
-    resume();
-  });
-  const endDrag = () => { st.drag = null; };
-  canvas.addEventListener('pointerup', endDrag);
-  canvas.addEventListener('pointercancel', endDrag);
-
-  return {
-    canvas,
-    set(region, geo, hot) {
-      st.region = region;
-      st.geo = geo;
-      st.hot = !!hot;
-    },
-    resume,
-  };
-}
-
-// 复用已有地球实例，避免定时刷新时把旋转角度重置造成跳动
-function mountGlobe(key, el, region, geo, hot) {
-  const old = GLOBES[key];
-  if (old && old.canvas.isConnected && el.contains(old.canvas)) {
-    old.set(region, geo, hot);
-    old.resume();
-    syncMapChrome(el, geo);
-    return old;
-  }
-  const canvas = el.querySelector('canvas.globe-canvas');
-  if (!canvas) return null;
-  const inst = createGlobe(canvas, region, geo, hot);
-  GLOBES[key] = inst;
-  inst.resume();
-  return inst;
-}
-
 // ---------- 科技连线地图（canvas：来源城市 → 目的地流光弧线） ----------
 // 与平面点阵共用轮廓几何（viewBox 坐标），canvas 端等比缩放投影。
 const ARC_MAPS = {};
@@ -2779,20 +2885,21 @@ function createArcMap(canvas, region, geo, hot) {
     return !!(shell && shell.classList.contains('light'));
   };
 
+  // 地图画布配色：浅色轨 = cream 画布 + 墨黑飞线；深轨 = 纯黑 + 白主线 + link-mint 落点
   const palette = () => (isLight()
     ? {
-        bg1: '#f8f3ec', bg2: '#e7dccd', grid: 'rgba(140,104,72,.10)',
-        dot: 'rgba(154,128,106,.50)', dotHi: 'rgba(210,110,50,.85)',
-        arcRGB: '196,110,50', destRGB: '44,122,90', scan: '196,110,50',
-        insetBg: 'rgba(248,243,236,.85)', insetBorder: 'rgba(160,130,100,.5)',
-        insetLine: 'rgba(160,130,100,.75)', insetLabel: '#8a745c',
+        bg1: '#fbfbf5', bg2: '#f2f0e7', grid: 'rgba(0,0,0,.05)',
+        dot: 'rgba(0,0,0,.22)', dotHi: 'rgba(0,0,0,.72)',
+        arcRGB: '0,0,0', destRGB: '31,107,76', scan: '31,107,76',
+        insetBg: 'rgba(251,251,245,.88)', insetBorder: 'rgba(0,0,0,.14)',
+        insetLine: 'rgba(0,0,0,.34)', insetLabel: '#71717a',
       }
     : {
-        bg1: '#081120', bg2: '#0d1c30', grid: 'rgba(56,214,255,.08)',
-        dot: 'rgba(56,214,255,.38)', dotHi: 'rgba(56,214,255,.9)',
-        arcRGB: '56,214,255', destRGB: '53,224,161', scan: '56,214,255',
-        insetBg: 'rgba(8,17,32,.8)', insetBorder: 'rgba(56,214,255,.35)',
-        insetLine: 'rgba(56,214,255,.55)', insetLabel: 'rgba(120,190,230,.9)',
+        bg1: '#000000', bg2: '#0a0a0a', grid: 'rgba(255,255,255,.05)',
+        dot: 'rgba(255,255,255,.22)', dotHi: 'rgba(255,255,255,.85)',
+        arcRGB: '255,255,255', destRGB: '153,179,173', scan: '153,179,173',
+        insetBg: 'rgba(0,0,0,.72)', insetBorder: 'rgba(255,255,255,.22)',
+        insetLine: 'rgba(255,255,255,.34)', insetLabel: 'rgba(255,255,255,.6)',
       });
 
   function fit() {
@@ -3167,6 +3274,7 @@ async function loadTraffic() {
     const req = t.requests || 0;
     renderKpis(document.getElementById('traffic-kpis'), [
       { label: '请求次数', value: req, cls: 'acc', sub: rangeLabel(STATS.range) + (STATS.app ? ' · ' + STATS.app : '') },
+      { label: '实时连接', value: s.active_conns || 0, cls: 'live', sub: '当前活跃 TCP 连接' },
       { label: 'PV', value: t.pv || 0, sub: '页面浏览量' },
       { label: 'UV', value: t.uv || 0, sub: '按 IP + UA 去重' },
       { label: '独立 IP', value: t.unique_ips || 0, sub: '含放行与拦截' },
@@ -3178,20 +3286,20 @@ async function loadTraffic() {
 
     const series = t.series || [];
     lineChart(document.getElementById('traffic-trend'), [
-      { name: '请求', color: '#4a9eda', points: series.map(p => ({ ts: p.ts, v: p.requests })) },
-      { name: '拦截', color: '#f06a6a', points: series.map(p => ({ ts: p.ts, v: p.blocked })) },
+      { name: '请求', color: C_INK, points: series.map(p => ({ ts: p.ts, v: p.requests })) },
+      { name: '拦截', color: C_BLOCK, points: series.map(p => ({ ts: p.ts, v: p.blocked })) },
     ]);
 
     const groups = [
-      { name: '2xx 成功', count: sumStatus('2'), color: '#3ddc97' },
-      { name: '3xx 跳转', count: sumStatus('3'), color: '#4a9eda' },
-      { name: '4xx 客户端', count: sumStatus('4'), color: '#e3b341' },
-      { name: '5xx 服务端', count: sumStatus('5'), color: '#f06a6a' },
+      { name: '2xx 成功', count: sumStatus('2'), color: C_SAGE },
+      { name: '3xx 跳转', count: sumStatus('3'), color: C_GREY },
+      { name: '4xx 客户端', count: sumStatus('4'), color: C_AMBER },
+      { name: '5xx 服务端', count: sumStatus('5'), color: C_BLOCK },
     ].filter(g => g.count > 0);
     // 状态码明细缺失（旧版本落库的分钟、未写响应）用残差补齐，
     // 保证环形图合计与「请求次数」一致，不会出现 22 万请求只显示 23 个状态码。
     const missing = Math.max(0, req - groups.reduce((n, g) => n + g.count, 0));
-    if (missing > 0) groups.push({ name: '其他 / 未记录', count: missing, color: '#6b7785' });
+    if (missing > 0) groups.push({ name: '其他 / 未记录', count: missing, color: C_SLATE });
     donut(document.getElementById('traffic-status'), groups,
       { colors: groups.map(g => g.color), center: '状态码' });
 
@@ -3234,13 +3342,12 @@ async function renderTrafficMap() {
 
 // 统一入口：地球 / 连线模式复用已有 canvas，避免定时刷新把动画状态重置
 function renderMapInto(el, key, region, geo, hot, style) {
-  const reuse = (style === 'globe' && mountGlobe(key, el, region, geo, hot))
-    || (style === 'arc' && mountArc(key, el, region, geo, hot));
+  const reuse = style === 'arc' && mountArc(key, el, region, geo, hot);
   if (reuse) return;
   el.innerHTML = mapHtml(region, geo, hot, style);
-  if (style === 'globe') mountGlobe(key, el, region, geo, hot);
   if (style === 'arc') mountArc(key, el, region, geo, hot);
 }
+
 
 function renderGeoList(geo) {
   const el = document.getElementById('traffic-geo-list');
@@ -3285,11 +3392,11 @@ async function loadSecurity() {
 
     const points = d.series || [];
     const keys = [
-      { key: 'detect', name: '检测', color: '#4a9eda' },
-      { key: 'ban', name: '封禁', color: '#f06a6a' },
-      { key: 'acl', name: '名单命中', color: '#e3b341' },
-      { key: 'ratelimit', name: 'CC 限流', color: '#a371f7' },
-      { key: 'challenge', name: '人机验证', color: '#3ddc97' },
+      { key: 'detect', name: '检测', color: C_INK },
+      { key: 'ban', name: '封禁', color: C_BLOCK },
+      { key: 'acl', name: '名单命中', color: C_AMBER },
+      { key: 'ratelimit', name: 'CC 限流', color: C_SLATE },
+      { key: 'challenge', name: '人机验证', color: C_SAGE },
     ].filter(k => points.some(p => (p[k.key] || 0) > 0));
     lineChart(document.getElementById('sec-trend'),
       keys.map(k => ({ name: k.name, color: k.color, points: points.map(p => ({ ts: p.ts, v: p[k.key] || 0 })) })));
@@ -3428,8 +3535,8 @@ async function loadReport(day) {
 
     const series = r.series || [];
     lineChart(document.getElementById('report-trend'), [
-      { name: '请求', color: '#4a9eda', points: series.map(p => ({ ts: p.ts, v: p.requests })) },
-      { name: '拦截', color: '#f06a6a', points: series.map(p => ({ ts: p.ts, v: p.blocked })) },
+      { name: '请求', color: C_INK, points: series.map(p => ({ ts: p.ts, v: p.requests })) },
+      { name: '拦截', color: C_BLOCK, points: series.map(p => ({ ts: p.ts, v: p.blocked })) },
     ], { height: 190 });
     donut(document.getElementById('report-categories'),
       (r.categories || []).map(c => ({ name: catLabel(c.name), count: c.count })), { center: '攻击类型' });
@@ -3507,13 +3614,13 @@ async function loadScreen() {
 
     const trend = d.trend || [];
     lineChart(document.getElementById('screen-trend'), [
-      { name: '请求', color: '#38d6ff', points: trend.map(p => ({ ts: p.ts, v: p.requests })) },
-      { name: '拦截', color: '#ff6b81', points: trend.map(p => ({ ts: p.ts, v: p.blocked })) },
+      { name: '请求', color: SC_INK, points: trend.map(p => ({ ts: p.ts, v: p.requests })) },
+      { name: '拦截', color: SC_BLOCK, points: trend.map(p => ({ ts: p.ts, v: p.blocked })) },
     ], { height: 240, tickFormatter: dayLabel });
 
     const ops = d.ops || [];
     lineChart(document.getElementById('screen-ops'), [
-      { name: 'QPS', color: '#35e0a1', points: ops.map((v, i) => ({ ts: d.generated_at - (ops.length - i) + 1, v })) },
+      { name: 'QPS', color: SC_MINT, points: ops.map((v, i) => ({ ts: d.generated_at - (ops.length - i) + 1, v })) },
     ], { height: 240, tickFormatter: (ts) => new Date(ts * 1000).toLocaleTimeString('zh-CN', { minute: '2-digit', second: '2-digit', hour12: false }) });
 
     STATS.screenGeo = d.geo;
@@ -3643,6 +3750,43 @@ async function loadStatisticsApps() {
 }
 
 // ============================================================
+// 域名转发：按端口展示「Host/SNI → 应用 → 上游 → 证书」实时生效关系
+// ============================================================
+let vhostCache = null;
+
+/// 每端口的域名计数：port -> (数量, 协议)。应用卡片用它打「同端口 N 域」徽标。
+function vhostPortCounts() {
+  const out = {};
+  (vhostCache?.groups || []).forEach(g => {
+    if (g.port !== 'any') out[g.port] = { count: g.domains.length, protocol: g.protocol };
+  });
+  return out;
+}
+
+function setVhostCache(d) {
+  vhostCache = d;
+  // 应用卡片可能在 vhost 数据加载完成前就渲染完了，补一次重绘
+  if (appsCache.length && document.querySelector('.page[data-page="apps"]')?.classList.contains('active')) {
+    renderAppCards();
+  }
+}
+
+const certStateLabel = (s) => ({ exact: '精确证书', wildcard: '通配证书', default: '默认证书', none: '缺证书' }[s] || s);
+const certStateTag = (s) => ({ exact: 'allow', wildcard: 'allow', default: '', none: 'deny' }[s] || '');
+
+/// 取 /api/vhosts 只为应用卡片上的「同端口 N 域」徽标；
+/// 转发规则本身在应用详情的「转发规则」页签里配，不单独占一个菜单。
+async function loadVhosts() {
+  try {
+    const d = await api('/vhosts');
+    setVhostCache(d);
+    return d;
+  } catch {
+    return null;
+  }
+}
+
+// ============================================================
 // 应用
 // ============================================================
 let appsCache = [];
@@ -3665,21 +3809,29 @@ const featureLabel = (k) => ({ attack: '攻击防护', cc: 'CC 防护', bot: 'BO
 
 function appCard(a) {
   const domains = [a.domains?.primary, ...(a.domains?.aliases || [])].filter(Boolean);
-  const ports = (a.listen_ports || []).join(' / ') || '任意';
+  const portList = a.listen_ports || [];
+  const counts = vhostPortCounts();
+  const shared = portList
+    .map(p => counts[String(p)])
+    .filter(x => x && x.count > 1);
+  const shareTag = shared.length
+    ? `<span class="vh-share" title="这些端口上还有其它域名共用">同端口 ${Math.max(...shared.map(x => x.count))} 域</span>`
+    : '';
+  const ports = portList.join(' / ') || '任意';
   const f = appFeatures(a);
   const observing = appObserve(a);
   const idArg = `'${String(a.id).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
   return `<article class="app-card ${a.enabled ? '' : 'disabled'}">
     <div class="app-card-head">
       <div>
-        <div class="app-name">${esc(a.name || a.id)}<span class="app-id">#${esc(a.id)}</span></div>
+        <div class="app-name">${esc(a.name || a.id)}</div>
         <div class="app-sub">${accessModeLabel(a.access_mode)}${a.group ? ' · ' + esc(a.group) : ''}</div>
       </div>
       <span class="tag ${a.enabled ? 'allow' : 'deny'}">${a.enabled ? '启用' : '禁用'}</span>
     </div>
     <div class="app-cols">
       <div class="app-col"><span>域名</span><b>${domains.map(esc).join('<br>') || '—'}</b></div>
-      <div class="app-col"><span>监听端口</span><b>${esc(ports)}</b></div>
+      <div class="app-col"><span>监听端口</span><b>${esc(ports)}${shareTag}</b></div>
       <div class="app-col"><span>上游 / 目标</span><b>${targetSummary(a)}</b></div>
       <div class="app-col"><span>应用路由</span><b>${a.routes?.length || 0} 条</b></div>
     </div>
@@ -3703,8 +3855,8 @@ async function loadApps() {
   if (!el) return;
   const q = (document.getElementById('apps-q')?.value || '').trim().toLowerCase();
   try {
-    // 详情页的证书下拉需要完整列表
-    await ensureCerts(true);
+    // 详情页的证书下拉需要完整列表；域名转发页的共享计数也一并预热
+    await Promise.all([ensureCerts(true), loadVhosts().catch(() => {})]);
     let apps = await api('/apps');
     if (q) {
       apps = apps.filter(a => [a.id, a.name, a.description, a.group, a.domains?.primary,
@@ -3713,10 +3865,23 @@ async function loadApps() {
         .filter(Boolean).join(' ').toLowerCase().includes(q));
     }
     appsCache = apps;
-    el.innerHTML = apps.length
-      ? apps.map(appCard).join('')
-      : '<div class="empty">还没有应用，点右上角添加应用</div>';
+    renderAppCards(q);
   } catch (e) { el.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
+}
+
+function renderAppCards(q = '') {
+  const el = document.getElementById('apps');
+  if (!el) return;
+  let list = appsCache;
+  if (q) {
+    list = list.filter(a => [a.id, a.name, a.description, a.group, a.domains?.primary,
+      ...(a.domains?.aliases || []), ...(a.listen_ports || []),
+      ...(a.upstreams || []).map(u => u.addr)]
+      .filter(Boolean).join(' ').toLowerCase().includes(q));
+  }
+  el.innerHTML = list.length
+    ? list.map(appCard).join('')
+    : '<div class="empty">还没有应用，点右上角添加应用</div>';
 }
 
 async function toggleFeature(id, key) {
@@ -3758,7 +3923,7 @@ async function toggleApp(id, enabled) {
 function blankApp() {
   return {
     id: '', name: '', enabled: true, description: '', group: '',
-    domains: { primary: '', aliases: [] }, listen_ports: [], upstreams: [], routes: [],
+    domains: { primary: '', aliases: [] }, listen_ports: [], upstreams: [], domain_upstreams: [], routes: [],
     tls: { mode: 'auto', cert_id: null }, policy: {},
     lb: { algorithm: 'round_robin', sticky: false },
     timeouts: { connect: '5s', read: '60s', write: '60s', idle: '75s', request: null },
@@ -3839,16 +4004,23 @@ async function detailToggleEnabled() {
   openAppDetail(id);
 }
 
-async function openAppDetail(id) {
+async function openAppDetail(id, tab) {
   try {
     const data = await api('/apps/' + encodeURIComponent(id));
     currentApp = data.app;
     appDetailStats = data.stats;
     appDetailHealth = data.health || [];
     appDetailNew = false;
-    appDetailTab = 'basicInfo';
+    appDetailTab = tab || 'basicInfo';
     showAppDetailView();
   } catch (e) { showMsg('加载应用失败：' + e.message, 'error'); }
+}
+
+/// 从「域名转发」页直达某个应用的「转发规则」页签：
+/// 域名映射的配置入口在应用里，总览页只负责看和跳。
+function editDomainUpstreams(appId) {
+  gotoPage('apps');
+  openAppDetail(appId, 'forwardingRule');
 }
 
 function openAppEditor(app) {
@@ -3881,8 +4053,13 @@ function renderAppDetail() {
 
   if (appDetailTab === 'basicInfo') {
     const health = (appDetailHealth || []).map(h => `<span class="tag ${h.healthy ? 'allow' : 'deny'}">${esc(h.addr)} · ${h.healthy ? '健康' : '异常'}</span>`).join(' ') || '<span class="muted">暂无运行时状态</span>';
+    // 应用 ID 是内部主键：新建时由后端自增生成，不在表单里让用户填（避免手填撞库覆盖）；
+    // 编辑已有应用时只读展示，兼容老数据可见但不可改。
+    const idField = appDetailNew
+      ? `<div><label>应用 ID</label><div class="hint" style="margin:0">保存后自动生成</div></div>`
+      : `<div><label for="ad-id">应用 ID</label><input id="ad-id" value="${esc(a.id)}" readonly tabindex="-1" style="opacity:.6;cursor:not-allowed"></div>`;
     el.innerHTML = `<div class="fieldset">
-      <div><label for="ad-id">应用 ID</label><input id="ad-id" value="${esc(a.id)}" ${appDetailNew ? '' : 'readonly'} placeholder="nas"></div>
+      ${idField}
       <div><label for="ad-name">名称</label><input id="ad-name" value="${esc(a.name || '')}"></div>
       <div><label for="ad-group">分组</label><input id="ad-group" value="${esc(a.group || '')}" placeholder="家庭服务"></div>
       <div><label for="ad-status">状态</label><select id="ad-status">
@@ -3890,7 +4067,8 @@ function renderAppDetail() {
         <option value="false" ${!a.enabled ? 'selected' : ''}>禁用</option></select></div>
       <div class="wide"><label for="ad-desc">描述</label><input id="ad-desc" value="${esc(a.description || '')}" placeholder="备注用途"></div>
       <div><label for="ad-domain">主域名</label><input id="ad-domain" value="${esc(a.domains?.primary || '')}" placeholder="nas.home.lan"></div>
-      <div><label for="ad-aliases">别名域名（逗号分隔）</label><input id="ad-aliases" value="${esc((a.domains?.aliases || []).join(', '))}"></div>
+      <div><label for="ad-aliases">别名域名（逗号分隔）</label><input id="ad-aliases" value="${esc((a.domains?.aliases || []).join(', '))}">
+        <div class="hint" style="margin:2px 0 0">多个域名要各自回源到不同源站时，先在这里加别名，再到「转发规则 → 按域名指定上游」配对。</div></div>
       <div><label for="ad-ports">监听端口（逗号分隔，空为任意）</label><input id="ad-ports" value="${(a.listen_ports || []).join(', ')}"></div>
       <div><label for="ad-mode">接入方式</label><select id="ad-mode" onchange="collectAppDetail();renderAppDetail()">
         <option value="proxy" ${a.access_mode === 'proxy' ? 'selected' : ''}>反向代理</option>
@@ -3931,23 +4109,75 @@ function renderAppDetail() {
       return;
     }
     const ups = a.upstreams?.length ? a.upstreams : [{ addr: '', port: null, scheme: 'http', weight: 1, backup: false, max_conns: 128 }];
+    const duRows = (a.domain_upstreams || []).map((r, i) => domainUpstreamRow(r, i)).join('');
     el.innerHTML = `<div class="fieldset">
-      <div class="wide"><label>上游服务器</label></div>
-      <div class="wide"><table id="app-upstreams"><thead><tr>
-        <th>地址</th><th>端口</th><th>协议</th><th>权重</th><th>备份</th><th>最大连接</th><th></th>
-      </tr></thead><tbody>${ups.map((u, i) => upstreamRow(u, i)).join('')}</tbody></table></div>
-      <div class="wide"><button type="button" onclick="addUpstreamRow()">+ 添加上游</button></div>
-      <div><label for="ad-lb">负载均衡</label><select id="ad-lb">
-        ${[['round_robin', '轮询'], ['weighted', '加权'], ['least_conn', '最少连接'], ['ip_hash', 'IP 哈希'], ['consistent_hash', '一致性哈希']]
-          .map(([v, t]) => `<option value="${v}" ${a.lb?.algorithm === v ? 'selected' : ''}>${t}</option>`).join('')}
-      </select></div>
-      <div><label class="row"><input type="checkbox" id="ad-sticky" ${a.lb?.sticky ? 'checked' : ''}> 会话保持</label></div>
-      <div><label class="row"><input type="checkbox" id="ad-hc" ${a.health_check?.active?.enabled ? 'checked' : ''}> 主动健康检查</label></div>
-      <div><label for="ad-hc-path">健康检查路径</label><input id="ad-hc-path" value="${esc(a.health_check?.active?.path || '/')}"></div>
-      <div><label for="ad-hc-interval">检查间隔</label><input id="ad-hc-interval" value="${esc(a.health_check?.active?.interval || '10s')}"></div>
-      <div><label class="row"><input type="checkbox" id="ad-pc" ${a.health_check?.passive?.enabled !== false ? 'checked' : ''}> 被动健康检查</label></div>
-      <div class="wide hint">备份上游仅在主上游全部不可用时接管流量。权重只在加权算法下生效。</div>
+      <div class="wide"><div class="fw-sec">
+        <div class="fw-sec-head"><b>应用默认上游</b>
+          <span class="hint">没在下面单独指定的域名都走这里。</span></div>
+        <table class="up-table" id="app-upstreams">
+          <colgroup><col><col style="width:104px"><col style="width:96px"><col style="width:84px"><col style="width:64px"><col style="width:104px"><col style="width:72px"></colgroup>
+          <thead><tr><th>地址</th><th>端口</th><th>协议</th><th>权重</th><th>备份</th><th>最大连接</th><th></th></tr></thead>
+          <tbody>${ups.map((u, i) => upstreamRow(u, i)).join('') || '<tr class="empty-row"><td colspan="7">还没有上游，点下面「+ 添加上游」</td></tr>'}</tbody>
+        </table>
+        <div class="fw-sec-foot"><button type="button" onclick="addUpstreamRow()">+ 添加上游</button></div>
+      </div></div>
+
+      <div class="wide"><div class="fw-sec">
+        <div class="fw-sec-head"><b>按域名转发</b>
+          <span class="hint">一个域名一条规则：不同域名可以转发到不同后端。清空整行即回落上面的默认上游。</span></div>
+        <table class="up-table" id="app-domain-upstreams">
+          <colgroup><col style="width:38%"><col><col style="width:104px"><col style="width:96px"><col style="width:72px"></colgroup>
+          <thead><tr><th>域名</th><th>地址</th><th>端口</th><th>协议</th><th></th></tr></thead>
+          <tbody>${duRows || '<tr class="empty-row"><td colspan="5">还没有按域名转发规则，所有域名都走上面的默认上游</td></tr>'}</tbody>
+        </table>
+        <datalist id="app-domain-list">${[a.domains?.primary, ...(a.domains?.aliases || [])].filter(Boolean).map(d => `<option value="${esc(d)}"></option>`).join('')}</datalist>
+        <div class="fw-sec-foot"><button type="button" onclick="addDomainUpstreamRow()">+ 添加域名映射</button></div>
+      </div></div>
+
+      <div class="wide"><div class="fw-sec">
+        <div class="fw-sec-head"><b>负载均衡与健康检查</b>
+          <span class="hint">同一应用的多条上游怎么分流、以及后端挂掉多久被摘掉。</span></div>
+        <div class="fw-sec-body">
+          <div class="fw-group">
+            <div class="fw-group-title">负载均衡</div>
+            <div class="fw-grid">
+              <div class="fw-field">
+                <label for="ad-lb">负载均衡方式</label>
+                <select id="ad-lb">
+                  ${[['round_robin', '轮询'], ['weighted', '加权'], ['least_conn', '最少连接'], ['ip_hash', 'IP 哈希'], ['consistent_hash', '一致性哈希']]
+                    .map(([v, t]) => `<option value="${v}" ${a.lb?.algorithm === v ? 'selected' : ''}>${t}</option>`).join('')}
+                </select>
+              </div>
+              <div class="fw-field">
+                <label class="fw-check"><input type="checkbox" id="ad-sticky" ${a.lb?.sticky ? 'checked' : ''}> 会话保持</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="fw-group">
+            <div class="fw-group-title">健康检查</div>
+            <div class="fw-grid">
+              <div class="fw-field">
+                <label class="fw-check"><input type="checkbox" id="ad-hc" onchange="syncHealthCheckFields()" ${a.health_check?.active?.enabled ? 'checked' : ''}> 主动健康检查</label>
+              </div>
+              <div class="fw-field">
+                <label class="fw-check"><input type="checkbox" id="ad-pc" ${a.health_check?.passive?.enabled !== false ? 'checked' : ''}> 被动健康检查</label>
+              </div>
+              <div class="fw-field">
+                <label for="ad-hc-path">健康检查路径</label>
+                <input id="ad-hc-path" value="${esc(a.health_check?.active?.path || '/')}" placeholder="/">
+              </div>
+              <div class="fw-field">
+                <label for="ad-hc-interval">检查间隔</label>
+                <input id="ad-hc-interval" value="${esc(a.health_check?.active?.interval || '10s')}" placeholder="10s">
+              </div>
+            </div>
+            <div class="fw-note">备份上游仅在主上游全部不可用时接管流量；权重只在「加权」算法下生效。</div>
+          </div>
+        </div>
+      </div></div>
     </div>`;
+    syncHealthCheckFields();
     return;
   }
 
@@ -3972,32 +4202,63 @@ function renderAppDetail() {
       <div><label class="row"><input type="checkbox" id="ad-retry" ${a.retry?.enabled ? 'checked' : ''}> 启用重试</label></div>
       <div><label for="ad-attempts">重试次数</label><input type="number" id="ad-attempts" min="0" value="${a.retry?.attempts ?? 2}"></div>
       <div><label class="row"><input type="checkbox" id="ad-ws" ${a.websocket ? 'checked' : ''}> WebSocket</label></div>
-      <h3>头部改写（JSON）</h3>
-      <div class="wide"><textarea id="ad-headers" rows="3" placeholder='{"request":{"set":{},"add":{},"remove":[]}}'>${esc(JSON.stringify(a.headers || {}, null, 2))}</textarea></div>
-      <h3>策略覆盖（JSON，留空跟随全局）</h3>
-      <div class="wide"><textarea id="ad-policy" rows="4" placeholder='{ "preset": "strict", "block_threshold": 30 }'>${esc(JSON.stringify(Object.fromEntries(Object.entries(a.policy || {}).filter(([, v]) => v != null)), null, 2))}</textarea></div>
-      <div class="wide hint">策略支持 preset / protection / observe_mode / block_threshold / ratelimit / allow_cidr / deny_cidr / max_body_size / allow_methods。人机验证请用上方的应用级开关。</div>
+      <h3>请求头改写</h3>
+      <div class="wide" id="ad-headers-kv"></div>
+      <h3>策略覆盖</h3>
+      <div class="route-grid">
+        <div class="route-field">
+          <label>防护预设</label>
+          <select id="ad-pol-preset">
+            <option value="">跟随全局</option>
+            ${['strict', 'balanced', 'permissive'].map(p => `<option value="${p}" ${a.policy?.preset === p ? 'selected' : ''}>${{strict:'严格',balanced:'均衡',permissive:'宽松'}[p]}</option>`).join('')}
+          </select>
+        </div>
+        <div class="route-field">
+          <label>拦截阈值（风险分）</label>
+          <input type="number" id="ad-pol-threshold" min="0" max="100" value="${a.policy?.block_threshold ?? ''}" placeholder="全局默认">
+        </div>
+        <div class="route-field">
+          <label>最大请求体</label>
+          <input id="ad-pol-bodysize" value="${esc(a.policy?.max_body_size || '')}" placeholder="如 10MB">
+        </div>
+        <div class="route-field grow">
+          <label>放行方法（逗号分隔，留空不限制）</label>
+          <input id="ad-pol-methods" value="${esc((a.policy?.allow_methods || []).join(', '))}" placeholder="GET, POST">
+        </div>
+      </div>
+      <div class="wide"><label class="row" style="font-weight:400;font-size:12px"><input type="checkbox" id="ad-pol-adv-toggle" onchange="document.getElementById('ad-pol-adv').style.display=this.checked?'block':'none'"> 高级：直接编辑策略 JSON</label></div>
+      <div class="wide" id="ad-pol-adv" style="display:none"><textarea id="ad-policy" rows="3" placeholder='{ "ratelimit": {...}, "allow_cidr": [...] }'>${esc(JSON.stringify(Object.fromEntries(Object.entries(a.policy || {}).filter(([k, v]) => v != null && !['preset','block_threshold','max_body_size','allow_methods'].includes(k))), null, 2))}</textarea></div>
+      <div class="wide hint">常用策略已做成上方字段；ratelimit / allow_cidr / deny_cidr 等高级项用 JSON。留空表示跟随全局。</div>
     </div>`;
+    renderHeaderKv(document.getElementById('ad-headers-kv'), a.headers || {});
     return;
   }
 
   if (appDetailTab === 'tamper') {
     const t = a.tamper || { enabled: false, paths: [], action: 'block' };
     const isStatic = a.access_mode === 'static';
+    // 傻瓜化：用大白话讲清「这是什么 / 要不要开 / 开完点哪个」，普通运营不看技术词。
     el.innerHTML = `<div class="fieldset">
-      <div><label>防护方式</label><div class="hint" style="margin:0">${isStatic ? '静态站点实时比对（请求时拦截）' : '定时 / 手动检查（反向代理应用不经过静态文件服务）'}</div></div>
-      <div><label class="row" for="ad-tamper-enabled"><input type="checkbox" id="ad-tamper-enabled" ${t.enabled ? 'checked' : ''}> 启用网页防篡改</label></div>
-      <div><label for="ad-tamper-action">篡改处置</label><select id="ad-tamper-action">
-        <option value="block" ${t.action !== 'log' ? 'selected' : ''}>拦截访问并记录</option>
-        <option value="log" ${t.action === 'log' ? 'selected' : ''}>仅记录事件</option>
+      <div class="wide"><div class="hint" style="margin:0 0 4px">
+        网页防篡改 = <b>锁定你的网站文件</b>。开启并「开始保护」后，WAF 会记住当前页面长什么样；
+        一旦网页被人改动、新增或删除，就按下面的选择<b>拦截或提醒</b>，防止访客看到被挂马/改过的页面。
+      </div></div>
+      <div><label class="row" for="ad-tamper-enabled"><input type="checkbox" id="ad-tamper-enabled" ${t.enabled ? 'checked' : ''}> 开启网页防篡改</label></div>
+      <div><label for="ad-tamper-action">发现网页被改时</label><select id="ad-tamper-action">
+        <option value="block" ${t.action !== 'log' ? 'selected' : ''}>拦截访问（访客看到拦截提示）</option>
+        <option value="log" ${t.action === 'log' ? 'selected' : ''}>只记录，不拦截</option>
       </select></div>
-      <div class="wide"><label for="ad-tamper-paths">监控目录（每行一个；相对静态站点根目录，留空表示整个站点根目录）</label>
-        <textarea id="ad-tamper-paths" rows="4" placeholder="public&#10;uploads">${esc((t.paths || []).join('\n'))}</textarea></div>
-      <div class="wide hint">建立基线后会记录每个受保护文件的大小与 SHA-256。静态站点请求命中「文件被修改 / 新增文件」时按处置方式拦截或只记事件；「立即检查」还会发现被删除的文件。修改配置后请先保存，再重新建立基线。</div>
+      ${isStatic
+        ? `<div class="wide"><label for="ad-tamper-paths">要保护的目录（每行一个，留空 = 保护整个网站）</label>
+           <textarea id="ad-tamper-paths" rows="3" placeholder="不填 = 整站都保护&#10;只保护后台可填：admin">${esc((t.paths || []).join('\n'))}</textarea></div>
+           <div class="wide hint">一般<b>留空即可</b>（保护整个站点根目录）。只有想排除某些经常变动的目录时才填写。</div>`
+        : `<div class="wide"><label for="ad-tamper-paths">要保护的目录（每行一个<b>绝对路径</b>）</label>
+           <textarea id="ad-tamper-paths" rows="3" placeholder="/var/www/site&#10;/opt/app/public">${esc((t.paths || []).join('\n'))}</textarea></div>
+           <div class="wide hint">反向代理应用的网页文件在本机某个目录时，填该目录的<b>绝对路径</b>即可监控；文件在别的机器上则填不了，本功能不适用。</div>`}
       <div class="wide"><div id="ad-tamper-status" class="hint" style="margin:0">加载中…</div></div>
       <div class="wide" style="display:flex;gap:8px;flex-wrap:wrap">
-        <button type="button" onclick="buildTamperBaseline()">建立 / 重建基线</button>
-        <button type="button" onclick="scanTamper()">立即检查</button>
+        <button type="button" class="primary" onclick="buildTamperBaseline()">开始保护 / 重新记忆</button>
+        <button type="button" onclick="scanTamper()">立即检查一遍</button>
       </div>
       <div class="wide" id="ad-tamper-result"></div>
     </div>`;
@@ -4030,10 +4291,125 @@ function renderAppDetail() {
     return;
   }
 
-  el.innerHTML = `<div class="fieldset">
-    <div class="wide hint">按路径把请求分发到不同上游。路径按前缀匹配，rewrite 支持 replace / strip_prefix 等模式。</div>
-    <div class="wide"><textarea id="ad-routes" rows="10">${esc(JSON.stringify(a.routes || [], null, 2))}</textarea></div>
+  // 应用路由：结构化编辑，不再让用户手写 JSON。
+  // 每条路由 = 匹配路径 + 转发目标（本应用的上游组，或主机+路径改写）。
+  renderRoutesEditor(el, a.routes || []);
+}
+
+/// 单条路由的行 HTML。target 模式：upstreams=转发到上游组，hostpath=主机+路径改写
+function routeRowHtml(r, i) {
+  const mode = r.__mode || (r.upstreams && r.upstreams.length ? 'upstreams' : (r.rewrite ? 'hostpath' : 'upstreams'));
+  const upOpts = (currentApp.upstreams || []).map(u => {
+    const label = u.addr + (u.port ? ':' + u.port : '');
+    return `<option value="${esc(u.addr)}" ${(r.upstreams || []).some(x => x.addr === u.addr) ? 'selected' : ''}>${esc(label)}</option>`;
+  }).join('');
+  const upSelected = (r.upstreams || []).map(x => x.addr).filter(Boolean);
+  const rw = r.rewrite || {};
+  const rwMode = rw.mode || 'prefix';
+  return `<div class="route-card" data-route="${i}">
+    <div class="route-head">
+      <span class="route-num">路由 ${i + 1}</span>
+      <button type="button" class="danger sm" onclick="this.closest('.route-card').remove()">删除</button>
+    </div>
+    <div class="route-grid">
+      <div class="route-field grow">
+        <label>匹配路径（前缀）</label>
+        <input data-rf="path" value="${esc(r.path || '/')}" placeholder="/api">
+      </div>
+      <div class="route-field">
+        <label>转发到</label>
+        <select data-rf="mode" onchange="this.closest('.route-card').querySelector('.route-target').dataset.mode=this.value">
+          <option value="upstreams" ${mode === 'upstreams' ? 'selected' : ''}>指定上游</option>
+          <option value="hostpath" ${mode === 'hostpath' ? 'selected' : ''}>主机 + 路径</option>
+        </select>
+      </div>
+    </div>
+    <div class="route-target" data-mode="${mode}">
+      <div class="route-target-upstreams" data-rf-group="upstreams">
+        <label>选择上游（可多选，来自「转发规则」里配置的上游）</label>
+        <select data-rf="upstreams" multiple size="${Math.min(4, Math.max(2, (currentApp.upstreams || []).length))}">${upOpts}</select>
+        <div class="hint" style="margin:4px 0 0">${(currentApp.upstreams || []).length ? '按住 Ctrl/⌘ 多选' : '请先在「转发规则」页添加上游'}</div>
+      </div>
+      <div class="route-target-hostpath" data-rf-group="hostpath">
+        <div class="route-grid">
+          <div class="route-field">
+            <label>改写方式</label>
+            <select data-rf="rwmode">
+              <option value="strip_prefix" ${rwMode === 'strip_prefix' ? 'selected' : ''}>去掉匹配前缀</option>
+              <option value="add_prefix" ${rwMode === 'add_prefix' ? 'selected' : ''}>加前缀</option>
+              <option value="prefix" ${rwMode === 'prefix' ? 'selected' : ''}>替换前缀</option>
+            </select>
+          </div>
+          <div class="route-field grow">
+            <label>目标路径</label>
+            <input data-rf="rwvalue" value="${esc(rw.value || '')}" placeholder="/v2">
+          </div>
+        </div>
+        <div class="hint" style="margin-top:4px">例：匹配 <code>/api</code>、替换前缀为 <code>/v2</code>，请求 <code>/api/users</code> 会转发到上游的 <code>/v2/users</code>。</div>
+      </div>
+    </div>
   </div>`;
+}
+
+function renderRoutesEditor(el, routes) {
+  el.innerHTML = `<div class="fieldset">
+    <div class="wide hint">按路径把请求分发到不同目标。<b>匹配路径</b>按前缀匹配；<b>指定上游</b>只把这些路径发给选中的上游，<b>主机+路径</b>把匹配前缀改写成目标路径再发给默认上游。</div>
+    <div class="wide" id="route-list">${routes.map((r, i) => routeRowHtml(r, i)).join('')}</div>
+    <div class="wide"><button type="button" onclick="addRouteRow()">+ 添加路由</button></div>
+  </div>`;
+}
+
+function addRouteRow() {
+  const list = document.getElementById('route-list');
+  if (!list) return;
+  list.insertAdjacentHTML('beforeend', routeRowHtml({ path: '/', upstreams: [] }, list.children.length));
+}
+
+// ---------- 请求头改写：键值对编辑器（替代 JSON textarea，普通运营可上手） ----------
+// headers 结构：{request:{set:{k:v},add:{k:v},remove:[k]},response:{...}}。这里先编辑 request。
+function kvRowHtml(group, k, v) {
+  return `<div class="kv-row" data-kv-group="${group}">
+    <input data-kv="key" value="${esc(k || '')}" placeholder="头名，如 X-Real-IP">
+    <span class="kv-eq">=</span>
+    <input data-kv="value" value="${esc(v ?? '')}" placeholder="值，如 $remote_addr">
+    <button type="button" class="danger sm" onclick="this.closest('.kv-row').remove()">删</button>
+  </div>`;
+}
+function kvListHtml(group, title, obj, hint) {
+  const rows = Object.entries(obj || {}).map(([k, v]) => kvRowHtml(group, k, v)).join('');
+  return `<div class="kv-block"><label>${title}</label>${rows}<div class="kv-list" data-kv-list="${group}"></div>
+    <button type="button" class="sm" onclick="addKvRow('${group}')">+ 加一条</button>
+    <div class="hint" style="margin:4px 0 0">${hint}</div></div>`;
+}
+function addKvRow(group) {
+  const list = document.querySelector(`[data-kv-list="${group}"]`);
+  if (list) list.insertAdjacentHTML('beforeend', kvRowHtml(group, '', ''));
+}
+function renderHeaderKv(el, headers) {
+  if (!el) return;
+  const req = headers.request || {};
+  el.innerHTML = kvListHtml('set', '设置请求头（已存在则覆盖）', req.set, '例：X-Forwarded-For = $remote_addr')
+    + kvListHtml('add', '添加请求头（已存在则追加成多值）', req.add, '')
+    + kvListHtml('remove', '删除请求头（只填头名，值留空）', Object.fromEntries((req.remove || []).map(k => [k, ''])), '例：X-Powered-By');
+}
+// 从键值对编辑器收集 headers（只处理 request；response 暂沿用 JSON 高级项）
+function collectHeaderKv() {
+  const grab = (group) => {
+    const out = {};
+    document.querySelectorAll(`[data-kv-group="${group}"]`).forEach(row => {
+      const k = row.querySelector('[data-kv="key"]').value.trim();
+      const v = row.querySelector('[data-kv="value"]').value;
+      if (k) out[k] = v;
+    });
+    return out;
+  };
+  const set = grab('set'), add = grab('add');
+  const remove = Object.keys(grab('remove'));
+  const headers = { ...(currentApp.headers || {}) };
+  headers.request = { set, add, remove };
+  if (!Object.keys(set).length && !Object.keys(add).length && !remove.length) delete headers.request;
+  if (!Object.keys(headers).length) return {};
+  return headers;
 }
 
 /// 应用详情里的日志：固定只查当前应用，不提供「全部应用」。
@@ -4066,22 +4442,89 @@ async function loadAppLogs() {
   }
 }
 
-function upstreamRow(u, i) {
-  return `<tr data-up="${i}">
-    <td><input data-f="addr" value="${esc(u.addr || '')}" placeholder="192.168.1.5"></td>
-    <td><input data-f="port" type="number" min="1" max="65535" value="${u.port ?? ''}" style="width:90px"></td>
-    <td><select data-f="scheme">${['http', 'https', 'grpc'].map(s => `<option value="${s}" ${u.scheme === s ? 'selected' : ''}>${s}</option>`).join('')}</select></td>
-    <td><input data-f="weight" type="number" min="1" value="${u.weight ?? 1}" style="width:80px"></td>
-    <td><input data-f="backup" type="checkbox" ${u.backup ? 'checked' : ''}></td>
-    <td><input data-f="max_conns" type="number" min="1" value="${u.max_conns ?? 128}" style="width:100px"></td>
+/// 一行「域名 → 上游」映射。
+/// 上游用 `地址:端口` 简写编辑，保存时解析成完整 upstreams 结构；
+/// 这样控制台不必为一个域名再开一张复杂表格。
+/// 一行「域名 → 上游」。字段与上面的上游表保持一致（地址 / 端口 / 协议），
+/// 否则同一个页面里两种上游写法，运营会不知道协议该在哪选。
+/// 一行对应一条上游；历史配置里一条规则挂多个上游时，第一个可编辑，
+/// 其余原样保留在 data-extra 里，保存时带回去，不会被界面悄悄丢掉。
+/// 把一条上游拆成「地址 / 端口 / 协议」三个字段。
+/// 库里可能存成 `http://10.0.0.14:7863`（历史配置、YAML 导入、接口写入都会这样），
+/// 直接塞进地址框会和旁边的协议列重复，这里统一拆开显示。
+function splitUpstream(u) {
+  let addr = (u.addr || '').trim();
+  let scheme = u.scheme || 'http';
+  let port = u.port ?? '';
+  const m = addr.match(/^([a-z]+):\/\/(.*)$/i);
+  if (m) { scheme = m[1].toLowerCase(); addr = m[2]; }
+  const idx = addr.lastIndexOf(':');
+  if (idx > 0) {
+    const tail = addr.slice(idx + 1);
+    if (/^\d+$/.test(tail)) {
+      if (!port) port = tail;
+      addr = addr.slice(0, idx);
+    }
+  }
+  return { addr, port, scheme };
+}
+
+function domainUpstreamRow(rule, i) {
+  const hosts = (rule.domains || []).join(', ');
+  const ups = rule.upstreams || [];
+  const extra = ups.slice(1);
+  const first = splitUpstream(ups[0] || {});
+  const scheme = first.scheme;
+  return `<tr data-du="${i}" data-extra="${esc(JSON.stringify(extra))}">
+    <td><input data-duf="domains" list="app-domain-list" value="${esc(hosts)}" placeholder="apiproxy.niao.fun"></td>
+    <td><input data-duf="addr" value="${esc(first.addr)}" placeholder="10.0.0.14"></td>
+    <td><input data-duf="port" type="number" min="1" max="65535" value="${first.port}" style="width:92px"></td>
+    <td><select data-duf="scheme">${['http', 'https', 'ws', 'wss', 'grpc'].map(v => `<option value="${v}" ${scheme === v ? 'selected' : ''}>${v}</option>`).join('')}</select></td>
     <td><button type="button" class="danger" onclick="this.closest('tr').remove()">删除</button></td>
   </tr>`;
+}
+
+function addDomainUpstreamRow() {
+  const tbody = document.querySelector('#app-domain-upstreams tbody');
+  if (!tbody) return;
+  tbody.insertAdjacentHTML('beforeend', domainUpstreamRow({ domains: [], upstreams: [] }, tbody.children.length));
+}
+
+function upstreamRow(u, i) {
+  const p = splitUpstream(u);
+  return `<tr data-up="${i}">
+    <td><input data-f="addr" value="${esc(p.addr)}" placeholder="192.168.1.5"></td>
+    <td><input data-f="port" type="number" min="1" max="65535" value="${p.port}" placeholder="80"></td>
+    <td><select data-f="scheme">${['http', 'https', 'ws', 'wss', 'grpc'].map(v => `<option value="${v}" ${p.scheme === v ? 'selected' : ''}>${v}</option>`).join('')}</select></td>
+    <td><input data-f="weight" type="number" min="1" value="${u.weight ?? 1}"></td>
+    <td><input data-f="backup" type="checkbox" ${u.backup ? 'checked' : ''}></td>
+    <td><input data-f="max_conns" type="number" min="1" value="${u.max_conns ?? 128}"></td>
+    <td><button type="button" class="danger" onclick="this.closest('tr').remove()">删除</button></td>
+  </tr>`;
+}
+
+/// 上游的归一化标识：用来在保存时按「地址+端口+协议」找回原来的权重/备份/连接数，
+/// 而不是靠 addr 字符串相等——addr 可能带 scheme 也可能不带。
+function upstreamKey(u) {
+  const p = splitUpstream(u);
+  return `${p.addr.toLowerCase()}|${p.port === '' || p.port == null ? '' : p.port}|${p.scheme}`;
 }
 
 function addUpstreamRow() {
   const tbody = document.querySelector('#app-upstreams tbody');
   if (!tbody) return;
   tbody.insertAdjacentHTML('beforeend', upstreamRow({ addr: '', port: null, scheme: 'http', weight: 1, backup: false, max_conns: 128 }, tbody.children.length));
+}
+
+/// 主动健康检查关掉时，路径与间隔没有意义，置灰避免填了不生效
+function syncHealthCheckFields() {
+  const on = !!document.getElementById('ad-hc')?.checked;
+  for (const id of ['ad-hc-path', 'ad-hc-interval']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.disabled = !on;
+    el.style.opacity = on ? '' : '.5';
+  }
 }
 
 /// 把当前页签里未保存的输入写回 currentApp，切换页签与保存前都会调用
@@ -4119,17 +4562,37 @@ function collectAppDetail() {
     a.upstreams = rows.map(tr => {
       const f = (n) => tr.querySelector(`[data-f="${n}"]`);
       const addr = f('addr').value.trim();
-      const prev = old.find(u => u.addr === addr) || {};
       const port = f('port').value.trim();
+      const scheme = f('scheme').value;
+      const prev = old.find(u => upstreamKey(u) === upstreamKey({ addr, port: port || null, scheme })) || {};
       return {
         ...prev, addr,
         port: port ? parseInt(port, 10) : null,
-        scheme: f('scheme').value,
+        scheme,
         weight: parseInt(f('weight').value, 10) || 1,
         backup: f('backup').checked,
         max_conns: parseInt(f('max_conns').value, 10) || 128,
       };
     }).filter(u => u.addr);
+    // 域名级上游：域名必须属于本应用（主域名/别名），保存前后端都会校验
+    a.domain_upstreams = [...document.querySelectorAll('#app-domain-upstreams tbody tr[data-du]')].map(tr => {
+      const f = (n) => tr.querySelector(`[data-duf="${n}"]`);
+      const domains = (f('domains')?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+      const addr = (f('addr')?.value || '').trim();
+      const portRaw = (f('port')?.value || '').trim();
+      let extra = [];
+      try { extra = JSON.parse(tr.dataset.extra || '[]'); } catch { extra = []; }
+      const upstreams = addr
+        ? [{
+            addr,
+            port: portRaw ? parseInt(portRaw, 10) : null,
+            scheme: f('scheme')?.value || 'http',
+            weight: 1, backup: false, max_conns: 128,
+            ...(extra[0] ? {} : {}),
+          }, ...extra]
+        : extra;
+      return { domains, upstreams };
+    }).filter(r => r.domains.length);
     a.lb = { ...(a.lb || {}), algorithm: val('ad-lb') || 'round_robin', sticky: bool('ad-sticky') };
     const hc = a.health_check || {};
     a.health_check = {
@@ -4159,15 +4622,24 @@ function collectAppDetail() {
     };
     a.retry = { ...(a.retry || {}), enabled: bool('ad-retry'), attempts: parseInt(val('ad-attempts'), 10) || 0 };
     a.websocket = bool('ad-ws');
-    for (const [field, id] of [['headers', 'ad-headers'], ['policy', 'ad-policy']]) {
-      const raw = val(id).trim();
-      if (raw) {
-        try { a[field] = JSON.parse(raw); }
-        catch { showMsg(`${field === 'headers' ? '头部改写' : '策略'} JSON 格式不对`, 'error'); }
-      } else {
-        a[field] = {};
-      }
+    // 头部改写：键值对编辑器
+    a.headers = collectHeaderKv();
+    // 策略覆盖：常用字段 + 高级 JSON 合并
+    const policy = {};
+    const preset = val('ad-pol-preset').trim();
+    if (preset) policy.preset = preset;
+    const thr = val('ad-pol-threshold').trim();
+    if (thr) policy.block_threshold = parseInt(thr, 10);
+    const bs = val('ad-pol-bodysize').trim();
+    if (bs) policy.max_body_size = bs;
+    const methods = val('ad-pol-methods').split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+    if (methods.length) policy.allow_methods = methods;
+    const advRaw = val('ad-policy').trim();
+    if (advRaw) {
+      try { Object.assign(policy, JSON.parse(advRaw)); }
+      catch { showMsg('高级策略 JSON 格式不对', 'error'); }
     }
+    a.policy = policy;
     return;
   }
   if (appDetailTab === 'tamper') {
@@ -4180,21 +4652,39 @@ function collectAppDetail() {
   }
   // 日志页签是只读视图，没有需要收集的字段
   if (appDetailTab === 'logs') return;
-  const raw = val('ad-routes').trim();
-  if (raw) {
-    try { a.routes = JSON.parse(raw); }
-    catch { showMsg('路由 JSON 格式不对', 'error'); }
-  } else {
-    a.routes = [];
-  }
+  // 从结构化路由编辑器收集（替代旧的 JSON textarea）
+  a.routes = [...document.querySelectorAll('#route-list .route-card')].map(card => {
+    const f = (n) => card.querySelector(`[data-rf="${n}"]`);
+    const path = (f('path')?.value || '').trim() || '/';
+    const mode = f('mode')?.value || 'upstreams';
+    const route = { path };
+    if (mode === 'upstreams') {
+      const chosen = [...(f('upstreams')?.selectedOptions || [])].map(o => o.value);
+      // 复用应用上游的完整配置（端口/协议/权重），只按 addr 选
+      route.upstreams = chosen.map(addr => (a.upstreams || []).find(u => u.addr === addr)).filter(Boolean);
+      if (!route.upstreams.length) delete route.upstreams;
+    } else {
+      const rwmode = f('rwmode')?.value || 'prefix';
+      const rwvalue = (f('rwvalue')?.value || '').trim();
+      if (rwvalue) route.rewrite = { mode: rwmode, value: rwvalue };
+    }
+    return route;
+  }).filter(r => r.upstreams || r.rewrite || r.path !== '/');
 }
 
 async function saveAppDetail() {
   if (!currentApp) return;
   collectAppDetail();
   const a = currentApp;
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(a.id)) return showMsg('ID 只能包含小写字母、数字和横线', 'error');
+  // 新建时空 id 由后端自增生成，跳过格式校验；编辑时 id 只读，本来合法，也无需再校验
+  if (!appDetailNew && !/^[a-z0-9][a-z0-9-]*$/.test(a.id)) return showMsg('ID 只能包含小写字母、数字和横线', 'error');
   if (!a.domains.primary) return showMsg('主域名不能为空', 'error');
+  // 域名级上游只能配本应用的域名：先在这里拦一次，别等后端报错
+  {
+    const own = new Set([a.domains.primary, ...(a.domains.aliases || [])].map(d => String(d).trim().toLowerCase()));
+    const bad = (a.domain_upstreams || []).flatMap(r => r.domains).find(d => !own.has(String(d).trim().toLowerCase()));
+    if (bad) return showMsg(`域名 ${bad} 不在本应用的主域名/别名里，请先在「基本信息」把它加到别名域名`, 'error');
+  }
   if (a.access_mode === 'proxy' && !a.upstreams.length) return showMsg('反向代理至少需要一个上游', 'error');
   if (a.access_mode === 'static' && !a.static_site.root) return showMsg('静态站点必须填写根目录', 'error');
   if (a.access_mode === 'redirect' && !a.redirect.target) return showMsg('重定向必须填写目标地址', 'error');
@@ -4202,10 +4692,12 @@ async function saveAppDetail() {
   const btn = document.getElementById('app-detail-save');
   btn.disabled = true; btn.textContent = '保存中…';
   try {
-    await api('/apps', { method: 'POST', body: JSON.stringify(a) });
-    showMsg(appDetailNew ? `已创建 ${a.id}` : `已更新 ${a.id}`);
+    // 新建时空 id 由后端自增生成并返回，前端以返回值为准，避免拿空 id 去刷新
+    const r = await api('/apps', { method: 'POST', body: JSON.stringify(a) });
+    const savedId = (r && r.id) ? r.id : a.id;
+    showMsg(r && r.created ? `已创建 ${savedId}` : `已更新 ${savedId}`);
     appDetailNew = false;
-    await openAppDetail(a.id);
+    await openAppDetail(savedId);
     loadStatistics();
   } catch (e) { showMsg('保存失败：' + e.message, 'error'); }
   finally { btn.disabled = false; btn.textContent = appDetailNew ? '创建' : '保存'; }
@@ -4217,11 +4709,11 @@ async function loadTamperStatus() {
   try {
     const s = await api(`/apps/${encodeURIComponent(currentApp.id)}/tamper`);
     if (!s.enabled) {
-      el.innerHTML = '未启用：勾选启用并保存后生效';
+      el.innerHTML = '还没开启：勾选「开启网页防篡改」并保存后生效';
     } else if (!s.baseline) {
-      el.innerHTML = '<span style="color:var(--warn)">基线未建立，防护尚未生效</span>';
+      el.innerHTML = '<span style="color:var(--warn)">已开启，但还没「开始保护」——点下方按钮让 WAF 记住当前网页</span>';
     } else {
-      el.innerHTML = `基线 <b style="color:var(--accent)">${s.baseline}</b> 个文件 · ${s.live_check ? '静态请求实时拦截已生效' : '仅在「立即检查」时比对'}<br><span class="muted">保护目录：${s.roots.map(esc).join('、') || '—'}</span>`;
+      el.innerHTML = `已保护 <b style="color:var(--accent)">${s.baseline}</b> 个网页文件 · ${s.live_check ? '访客访问时实时比对' : '定时/手动巡检'}<br><span class="muted">保护范围：${s.roots.map(esc).join('、') || '整个网站'}</span>`;
     }
   } catch (e) { el.textContent = '状态读取失败：' + e.message; }
 }
@@ -4231,6 +4723,19 @@ async function buildTamperBaseline() {
   if (appDetailNew) return showMsg('请先保存应用，再建立基线', 'error');
   collectAppDetail();
   const id = currentApp.id;
+  const isStatic = currentApp.access_mode === 'static';
+  // 前端预检：没有可保护目录时直接给出可操作指引，不让用户点了才吃后端报错。
+  // static：用站点根目录；proxy：要填绝对监控路径。
+  const hasPaths = (currentApp.tamper?.paths || []).filter(p => p.trim()).length > 0;
+  const hasRoot = isStatic && (currentApp.static_site?.root || '').trim();
+  if (!hasPaths && !hasRoot) {
+    return showMsg(
+      isStatic
+        ? '请先在「转发规则」页填写静态站点根目录，或在上方「要保护的目录」填路径'
+        : '请在上方「要保护的目录」填写网页文件的绝对路径（反向代理应用需手动指定）',
+      'error'
+    );
+  }
   try {
     // 先保存最新配置，服务端按库里的配置扫描目录
     await api('/apps', { method: 'POST', body: JSON.stringify(currentApp) });
@@ -4239,7 +4744,14 @@ async function buildTamperBaseline() {
     showMsg(`基线已建立：${r.baseline} 个文件${skipped ? `，跳过 ${skipped} 项` : ''}`);
     loadTamperStatus();
     loadApps();
-  } catch (e) { showMsg('建立基线失败：' + e.message, 'error'); }
+  } catch (e) {
+    // 把后端错误翻译成普通运营看得懂的话
+    const m = e.message || '';
+    let tip = '建立基线失败：' + m;
+    if (m.includes('没有可保护的目录') || m.includes('没有可检查')) tip = '还没有要保护的目录：' + (isStatic ? '请填写站点根目录' : '请填写网页文件的绝对路径');
+    else if (m.includes('没有可建立基线')) tip = '该目录下没有文件，或目录不存在（请检查路径是否写对、是否有读权限）';
+    showMsg(tip, 'error');
+  }
 }
 
 async function scanTamper() {
@@ -4337,8 +4849,33 @@ function bindRuleTabs() {
   });
 }
 
+/// 读取当前 ACL 默认策略。失败不打扰用户：下拉框停在默认值即可。
+async function loadAclMode() {
+  const el = document.getElementById('acl-mode');
+  if (!el) return;
+  try {
+    const r = await api('/acl/mode');
+    if (r && r.mode) el.value = r.mode;
+  } catch (_) { /* 未登录/网络问题：保持现状 */ }
+}
+
+async function setAclMode(mode) {
+  const el = document.getElementById('acl-mode');
+  const prev = mode === 'whitelist' ? 'blacklist' : 'whitelist';
+  try {
+    await api('/acl/mode', { method: 'POST', body: JSON.stringify({ mode }) });
+    showMsg(mode === 'whitelist'
+      ? '已切到白名单模式：只放行白名单与内网，其余请求直接拒绝'
+      : '已切到黑名单模式：未命中规则的请求正常放行');
+  } catch (e) {
+    if (el) el.value = prev;
+    showMsg(e.message || '切换失败', 'error');
+  }
+}
+
 async function loadRules() {
   const el = document.getElementById('rules');
+  loadAclMode();
   try {
     const data = await api('/rules');
     ruleCtx = { apps: data.apps || [], groups: data.ip_groups || [] };
@@ -4353,12 +4890,14 @@ function updateRuleCounts() {
   const count = (fn) => ruleCache.filter(fn).length;
   const set = (id, n) => { const el = document.getElementById(id); if (el) el.textContent = n; };
   set('cnt-0', count(r => r.action === 0));
-  set('cnt-1', count(r => r.action === 1));
+  // 硬封(4)和黑名单(1)都是拦截类，放在同一个页签里
+  set('cnt-1', count(r => r.action === 1 || r.action === 4));
   set('cnt-other', count(r => r.action === 2 || r.action === 3));
 }
 
 function tabFilter(r) {
   if (ruleTab === 'other') return r.action === 2 || r.action === 3;
+  if (ruleTab === '1') return r.action === 1 || r.action === 4;
   return r.action === Number(ruleTab);
 }
 
@@ -4373,7 +4912,7 @@ function renderRules() {
   if (!rows.length) {
     el.innerHTML = `<div class="empty">${ruleCache.length
       ? '这个分类下还没有规则'
-      : '还没有规则。白名单命中后跳过检测与封禁，黑名单直接拦截。'}</div>`;
+      : '还没有规则。白名单命中后跳过检测与封禁，黑名单直接拦截，硬封连白名单也救不了。'}</div>`;
     return;
   }
 
@@ -4382,7 +4921,7 @@ function renderRules() {
       <th style="width:80px">匹配方式</th><th>匹配条件</th><th>生效应用</th><th style="width:150px">创建时间</th><th></th></tr></thead>
     <tbody>${rows.map(r => `<tr>
       <td class="mono muted">${r.seq || '-'}</td>
-      <td><b>${esc(r.name || r.id)}</b><div class="sub" style="margin:2px 0 0"><code>${esc(r.id)}</code></div></td>
+      <td><b>${esc(r.name || r.id)}</b>${r.action === 4 ? ' <span class="tag deny">硬封</span>' : ''}<div class="sub" style="margin:2px 0 0"><code>${esc(r.id)}</code></div></td>
       <td>
         <label class="rswitch">
           <input type="checkbox" ${r.is_enabled !== false ? 'checked' : ''} onchange="toggleRule('${esc(r.id)}', this.checked)">
@@ -4531,7 +5070,9 @@ async function submitRule(e) {
   if (!rule.pattern.length) return showMsg('至少需要一个有效条件（匹配内容不能为空）', 'error');
   const badHeader = rule.pattern.some(g => g.some(c => c.k === 'header' && !c.sub_k));
   if (badHeader) return showMsg('请求头条件必须填写头名', 'error');
-  if (!rule.id) rule.id = 'rule-' + Date.now().toString(36);
+  // 新建时留空 id，交给后端用纳秒+随机+原子计数生成全局唯一 id，
+  // 前端自己用 Date.now() 毫秒级时间戳，连点两次会撞车互相覆盖
+  if (editingRule) rule.id = editingRule.id; else rule.id = '';
 
   btn.disabled = true; btn.textContent = '提交中…';
   try {
@@ -4894,6 +5435,7 @@ async function loadSubs() {
           <td style="white-space:nowrap">
             <button onclick="editSub('${esc(s.kind)}','${esc(s.name)}')">编辑</button>
             <button onclick="refreshSub('${esc(s.kind)}','${esc(s.name)}')">刷新</button>
+            ${s.kind === 'ip_list' ? `<button title="立即联网并应用本次列表，跳过「变更幅度超 50%」保护（仍保留 /0、前缀等硬性校验）" onclick="if(confirm('强制更新会跳过变更幅度保护，直接应用上游最新列表。确定继续？'))refreshSub('${esc(s.kind)}','${esc(s.name)}',true)">强制更新</button>` : ''}
             <button class="danger" onclick="deleteSub('${esc(s.kind)}','${esc(s.name)}')">删除</button>
           </td>
         </tr>`;
@@ -4981,7 +5523,7 @@ function showSubForm(sub) {
 
   const nameEl = document.getElementById('sf-name');
   nameEl.readOnly = !!sub;
-  nameEl.style.background = sub ? '#f5f5f2' : '#fff';
+  nameEl.style.background = sub ? 'var(--paper-soft)' : 'var(--white)';
   document.getElementById('sf-enabled').checked = cfg.enabled !== false;
   document.getElementById('sf-auto').checked = cfg.auto_update !== false;
   document.getElementById('sf-sig').checked = cfg.require_signature !== false;
@@ -5077,12 +5619,13 @@ async function submitSub(e) {
   finally { btn.disabled = false; btn.textContent = editingSub ? '保存并拉取' : '添加并拉取'; }
 }
 
-async function refreshSub(kind, name) {
-  showMsg(`正在重新拉取 ${name}…`);
+async function refreshSub(kind, name, force) {
+  showMsg(force ? `正在强制更新 ${name}（跳过变更幅度保护）…` : `正在重新拉取 ${name}…`);
   try {
-    const res = await api(`/subscriptions/${kind}/${encodeURIComponent(name)}/refresh`, { method: 'POST' });
+    const qs = force ? '?force=true' : '';
+    const res = await api(`/subscriptions/${kind}/${encodeURIComponent(name)}/refresh${qs}`, { method: 'POST' });
     if (res && res.warning) showMsg(res.warning, 'error');
-    else showMsg(`${name} 已刷新`);
+    else showMsg(force ? `${name} 已强制更新` : `${name} 已刷新`);
     loadSubs();
   } catch (e) { showMsg('刷新失败：' + e.message, 'error'); }
 }
@@ -5245,9 +5788,11 @@ function showDetail(title, rows) {
 }
 function hideDetail() { document.getElementById('detail-modal').classList.remove('show'); }
 
-function showEventDetail(i) {
+async function showEventDetail(i) {
   const e = eventCache[i];
   if (!e) return;
+  // 列表不返回 headers（省流量），详情按需按 id 拉完整请求头；先展示其余字段，
+  // headers 行显示占位，拉到后局部替换，避免整个详情卡住。
   showDetail('事件详情', [
     ['时间', esc(fmtTime(e.ts))],
     ['类型 / 处置', `${esc(kindLabel(e.kind))} · <span class="tag ${esc(e.action)}">${esc(actionLabel(e.action))}</span>`],
@@ -5264,13 +5809,26 @@ function showEventDetail(i) {
     ['命中规则名称', esc(ruleLabel(e.rule_names || e.rules))],
     ['风险标签', riskTagsHtml(e.risk_tags)],
     ['风险分', String(e.score ?? 0)],
-    ['请求头', e.headers
-      ? `<pre style="margin:0;text-align:left;max-height:240px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-all">${esc(e.headers)}</pre>`
-      : '—'],
+    ['请求头', '<span id="ev-detail-headers" class="sub" style="margin:0">加载中…</span>'],
     ['请求 ID', e.request_id
       ? `<code>${esc(e.request_id)}</code> <button onclick="gotoLogsByReq('${esc(e.request_id)}', '${esc(e.app || '')}')">查看日志</button>`
       : '—'],
   ]);
+  // 按需拉完整请求头并局部替换（列表不返回 headers）
+  try {
+    const full = await api(`/events/${e.id}`);
+    const box = document.getElementById('ev-detail-headers');
+    if (!box) return; // 用户已关掉详情
+    box.textContent = '';
+    if (full && full.headers) {
+      box.innerHTML = `<pre style="margin:0;text-align:left;max-height:240px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-all">${esc(full.headers)}</pre>`;
+    } else {
+      box.textContent = '—';
+    }
+  } catch (_) {
+    const box = document.getElementById('ev-detail-headers');
+    if (box) box.textContent = '加载失败';
+  }
 }
 
 /// 从事件详情跳日志。带上应用时只看该应用的日志。
@@ -5930,8 +6488,8 @@ function renderAttackOverview(o) {
   const series = (o.series || []).filter(p => p.ts);
   const longRange = (o.range || 0) > 86400;
   lineChart(document.getElementById('attack-trend'), [
-    { color: '#4a9eda', points: series.map(p => ({ ts: p.ts, v: p.total })) },
-    { color: '#f06a6a', points: series.map(p => ({ ts: p.ts, v: p.blocked })) },
+    { color: C_INK, points: series.map(p => ({ ts: p.ts, v: p.total })) },
+    { color: C_BLOCK, points: series.map(p => ({ ts: p.ts, v: p.blocked })) },
   ], { height: 220, tickFormatter: (ts) => (longRange ? dayLabel(ts) : hhmm(ts)) });
 
   donut(document.getElementById('attack-kinds'),
@@ -6096,7 +6654,7 @@ async function loadLeichiPage() {
     if (tokenEl && !tokenEl.value) tokenEl.value = cfg.token || '';
     renderLeichiReport(cfg.last);
   } catch (e) {
-    showMsg('读取雷池连接配置失败：' + e.message, 'err');
+    showMsg('读取雷池连接配置失败：' + e.message, 'error');
   }
 }
 
@@ -6133,7 +6691,7 @@ async function runLeichiSync(preview) {
   const url = (document.getElementById('leichi-url').value || '').trim();
   const token = (document.getElementById('leichi-token').value || '').trim();
   if (!url || !token) {
-    showMsg('请先填写雷池地址与 API Token', 'err');
+    showMsg('请先填写雷池地址与 API Token', 'error');
     return;
   }
   const el = document.getElementById('leichi-report');
@@ -6147,7 +6705,7 @@ async function runLeichiSync(preview) {
     showMsg(preview ? '预览完成' : `同步完成：应用 ${r.apps.imported} 个、规则 ${r.rules.imported} 条`);
   } catch (e) {
     el.innerHTML = `<div class="empty">同步失败：${esc(e.message)}</div>`;
-    showMsg('同步失败', 'err');
+    showMsg('同步失败', 'error');
   }
 }
 
@@ -6226,13 +6784,22 @@ async function pruneEvents() {
 // 有会话令牌才显示退出入口
 document.getElementById('logout-btn').style.display = adminToken() ? '' : 'none';
 document.getElementById('security-btn').style.display = adminToken() ? '' : 'none';
-// 仍用初始密码或未绑定动态口令时，顶部提示引导
-refreshSecurityBanner();
-loadStatisticsApps();
-loadStatistics();
+if (adminToken()) {
+  // 已登录：显示管理台骨架并加载数据
+  document.body.classList.remove('logged-out');
+  refreshSecurityBanner();
+  loadStatisticsApps();
+  loadStatistics();
+  // 侧栏「域名转发」徽标不依赖用户是否点进该页，启动时就取一次
+  loadVhosts().catch(() => {});
+} else {
+  // 未登录：隐藏骨架，直接弹登录框，不发起会 401 的请求
+  document.body.classList.add('logged-out');
+  showLogin('');
+}
 // 统计页保持轻量轮询；报告页不动，避免打断正在看的日报
 setInterval(() => {
-  if (currentPage === 'statistics' && STATS.tab !== 'reports') loadStatistics();
+  if (currentPage === 'statistics' && STATS.tab !== 'reports' && adminToken()) loadStatistics();
 }, 30000);
 </script>
 </body>

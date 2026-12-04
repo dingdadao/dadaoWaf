@@ -159,6 +159,15 @@ impl PathMatcher {
     }
 }
 
+/// 只做百分号解码、不做 dot 消解的路径。供 WAF 检测层使用：
+///
+/// `normalize_path` 会把 `%2e%2e` 消解掉，导致依赖 `..` 字面的穿越检测被绕过；
+/// 检测需要看到这个「解码后、消解前」的原始视图，与规范化视图双跑。
+pub fn decode_path_raw(raw: &str) -> String {
+    let path_part = raw.split(['?', '#']).next().unwrap_or("");
+    percent_decode(path_part)
+}
+
 /// 路径规范化。
 ///
 /// 步骤固定，顺序不可变：

@@ -185,13 +185,22 @@ impl<K: Eq + Hash + Clone> Sharded<K> {
 /// 才是需要单独限制的对象。
 pub struct ConnTable {
     shards: Vec<Mutex<HashMap<IpAddr, u32>>>,
+    /// 当前活跃连接总数（不限流也计入）。`ConnGuard` 创建 +1、Drop -1，
+    /// 供控制台「实时连接数」展示。用原子量而非扫所有分片求和，O(1) 且不加锁。
+    total: std::sync::atomic::AtomicUsize,
 }
 
 impl ConnTable {
     fn new() -> Self {
         Self {
             shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            total: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// 当前活跃连接总数（含不限流的应用）。
+    pub fn total_conns(&self) -> usize {
+        self.total.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn shard(&self, ip: &IpAddr) -> &Mutex<HashMap<IpAddr, u32>> {
@@ -200,33 +209,36 @@ impl ConnTable {
         &self.shards[(hasher.finish() as usize) % SHARDS]
     }
 
-    /// 尝试占用一个连接槽位。`limit == 0` 表示不限。
+    /// 尝试占用一个连接槽位。`limit == 0` 表示不限（仍计入实时连接总数）。
     fn try_acquire(self: &Arc<Self>, ip: IpAddr, limit: u32) -> Option<ConnGuard> {
-        if limit == 0 {
-            return Some(ConnGuard {
+        // 不论是否限流，只要成功拿到 guard 就是一个活跃连接，先记上总数
+        let guard = if limit == 0 {
+            ConnGuard {
                 table: self.clone(),
                 ip,
                 tracked: false,
-            });
-        }
-
-        {
-            let mut map = self
-                .shard(&ip)
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let count = map.entry(ip).or_insert(0);
-            if *count >= limit {
-                return None;
             }
-            *count += 1;
-        }
-
-        Some(ConnGuard {
-            table: self.clone(),
-            ip,
-            tracked: true,
-        })
+        } else {
+            {
+                let mut map = self
+                    .shard(&ip)
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let count = map.entry(ip).or_insert(0);
+                if *count >= limit {
+                    return None;
+                }
+                *count += 1;
+            }
+            ConnGuard {
+                table: self.clone(),
+                ip,
+                tracked: true,
+            }
+        };
+        self.total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(guard)
     }
 
     /// 当前某 IP 的并发数。
@@ -274,6 +286,10 @@ pub struct ConnGuard {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
+        // 与 try_acquire 里的 +1 对应，不论是否限流都要归还总数
+        self.table
+            .total
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         if self.tracked {
             self.table.release(self.ip);
         }
@@ -589,6 +605,25 @@ mod tests {
         drop(g1);
         assert_eq!(rl.conn_count(addr), 1);
         let _g3 = rl.try_acquire_conn(addr, 2).expect("释放后应能再次占用");
+    }
+
+    #[test]
+    fn total_conns_tracks_across_limited_and_unlimited() {
+        let rl = Arc::new(RateLimiter::new());
+        let a = ip("1.1.1.1");
+        let b = ip("2.2.2.2");
+        let table = rl.connection_table();
+        assert_eq!(table.total_conns(), 0, "初始无连接");
+
+        // 限流 + 不限流都计入总数
+        let g1 = rl.try_acquire_conn(a, 5).expect("限流连接");
+        let g2 = rl.try_acquire_conn(b, 0).expect("不限流连接");
+        assert_eq!(table.total_conns(), 2, "两条活跃连接");
+
+        drop(g1);
+        assert_eq!(table.total_conns(), 1, "释放一条后剩一");
+        drop(g2);
+        assert_eq!(table.total_conns(), 0, "全部释放归零");
     }
 
     #[test]

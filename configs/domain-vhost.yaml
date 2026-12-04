@@ -1,0 +1,74 @@
+# 域名转发（虚拟主机）示例：一个端口承载多个子域名
+#
+# 校验与路由调试：
+#   homewaf validate configs/domain-vhost.yaml
+#   homewaf route configs/domain-vhost.yaml nas.home.lan /
+#   homewaf route configs/domain-vhost.yaml api.dev.home.lan / --port 80
+#
+# 原理：TCP 层只有一个监听端口；HTTP/1.1 用 Host 头、HTTP/2 用 :authority、
+# HTTPS 握手用 TLS SNI 区分站点，域名分流发生在应用层。所以多个子域名可以
+# 共用 80/443，不需要给每个域名单独开端口，也不会互相串到对方的上游。
+#
+# 端到端跑通（上游用 4 个本地回显服务，端口 18101-18104）：
+#   homewaf import configs/domain-vhost.yaml --db /tmp/homewaf-vhost.db
+#   homewaf serve --db /tmp/homewaf-vhost.db --listen 127.0.0.1:18080 --admin-listen 127.0.0.1:19444
+#   curl -H 'Host: nas.home.lan'     http://127.0.0.1:18080/   # → 18101
+#   curl -H 'Host: photo.home.lan'   http://127.0.0.1:18080/   # → 18102（别名）
+#   curl -H 'Host: api.dev.home.lan' http://127.0.0.1:18080/   # → 18103（更长的通配后缀优先）
+#   curl -H 'Host: x.home.lan'       http://127.0.0.1:18080/   # → 18104（兜底通配）
+#   curl -H 'Host: evil.com'         http://127.0.0.1:18080/   # → 403（未配置域名）
+#
+# HTTPS：同一 443 上每个子域用各自证书，靠 SNI 选证（crates/proxy/src/tls.rs
+# 的 CertMap + SniResolver，已在控制台「证书管理」里绑定应用，热重载生效）。
+
+server:
+  listen: ["127.0.0.1:18080"]
+  # 开启 HTTPS 时把下面这行放开，并在控制台/证书库里配置各域名证书：
+  # tls_listen: ["0.0.0.0:443"]
+  admin:
+    listen: "127.0.0.1:19444"
+
+storage:
+  path: "/tmp/homewaf-vhost.db"
+
+applications:
+  # 1) 精确域名
+  - id: nas
+    name: "NAS 管理"
+    domains:
+      primary: "nas.home.lan"
+    upstreams:
+      - addr: 127.0.0.1
+        port: 18101
+
+  # 2) 精确域名 + 别名：多个域名进同一个应用、同一套上游
+  - id: photos
+    name: "家庭相册"
+    domains:
+      primary: "photos.home.lan"
+      aliases: ["photo.home.lan"]
+    upstreams:
+      - addr: 127.0.0.1
+        port: 18102
+
+  # 3) 通配子域：*.dev.home.lan 只匹配一级子域（a.b.dev.home.lan 不命中）
+  - id: dev
+    name: "开发环境"
+    domains:
+      primary: "dev.home.lan"
+      aliases: ["*.dev.home.lan"]
+    upstreams:
+      - addr: 127.0.0.1
+        port: 18103
+
+  # 4) 兜底通配：*.home.lan 接住其余一级子域
+  #    匹配优先级：精确（含别名）> 通配（后缀越长越优先）> 正则 > 拒绝
+  #    所有应用都不写 listen_ports = 接受任意端口，因此 80/443 由全部应用共享
+  - id: catchall
+    name: "其他子域"
+    domains:
+      primary: "home.lan"
+      aliases: ["*.home.lan"]
+    upstreams:
+      - addr: 127.0.0.1
+        port: 18104

@@ -14,8 +14,8 @@ pub mod domain;
 pub mod path;
 pub mod rewrite;
 
-pub use domain::{normalize_host, DomainMatcher};
-pub use path::{normalize_path, MatchKind, PathMatcher};
+pub use domain::{normalize_host, DomainMatcher, DomainUpstreamMatcher};
+pub use path::{decode_path_raw, normalize_path, MatchKind, PathMatcher};
 
 use std::sync::Arc;
 
@@ -53,6 +53,12 @@ pub struct Resolved {
     pub app_index: usize,
     /// 命中的路由索引；`None` 表示未匹配任何路由，应使用应用默认上游
     pub route_index: Option<usize>,
+    /// 命中的域名级上游索引；`None` 表示该域名没有专属上游。
+    ///
+    /// 与 `route_index` 是两个独立维度：域名决定「去哪个源站」，
+    /// 路由决定「路径怎么匹配与改写」。两者同时存在时，上游取路由专属，
+    /// 否则取域名专属，最后回落到应用默认上游。
+    pub domain_upstream_index: Option<usize>,
     pub match_kind: Option<MatchKind>,
     /// 规范化后的路径。**转发时必须使用它**，不能再用原始路径
     pub normalized_path: String,
@@ -65,6 +71,8 @@ pub struct Resolved {
 pub struct Router {
     apps: Arc<Vec<Application>>,
     domains: DomainMatcher,
+    /// 与应用索引对齐：每个应用内部的「域名 → 域名级上游」索引
+    domain_upstreams: Vec<DomainUpstreamMatcher>,
     /// 与应用索引对齐
     paths: Vec<PathMatcher>,
 }
@@ -77,13 +85,20 @@ impl Router {
         let domains = DomainMatcher::build(&apps, allow_regex)?;
 
         let mut paths = Vec::with_capacity(apps.len());
+        let mut domain_upstreams = Vec::with_capacity(apps.len());
         for app in &apps {
             paths.push(PathMatcher::build(&app.routes, allow_regex)?);
+            domain_upstreams.push(DomainUpstreamMatcher::build(
+                &app.id,
+                &app.domain_upstreams,
+                allow_regex,
+            )?);
         }
 
         Ok(Self {
             apps: Arc::new(apps),
             domains,
+            domain_upstreams,
             paths,
         })
     }
@@ -116,9 +131,16 @@ impl Router {
             None => (None, None),
         };
 
+        // 域名级上游：同一应用内不同域名各自回源。精确 Host 已在上面用于选应用，
+        // 这里再用同一个 Host 在该应用内部选源站。
+        let domain_upstream_index = self.domain_upstreams[app_index]
+            .lookup(host)
+            .filter(|&i| !app.domain_upstreams[i].upstreams.is_empty());
+
         Some(Resolved {
             app_index,
             route_index,
+            domain_upstream_index,
             match_kind,
             normalized_path,
         })
@@ -188,6 +210,7 @@ mod tests {
             },
             listen_ports: Vec::new(),
             upstreams: vec![upstream()],
+            domain_upstreams: Vec::new(),
             routes,
             tls: TlsModeConfig::default(),
             policy: Policy::default(),
@@ -275,6 +298,89 @@ mod tests {
         a.enabled = false;
         let router = Router::build(vec![a], false).unwrap();
         assert!(router.resolve("nas.home.lan", 443, "/").is_none());
+    }
+
+    #[test]
+    fn domain_upstream_selects_per_host() {
+        let mut a = app("api", "apiproxy.niao.fun", vec![route("/")]);
+        a.domains.aliases = vec!["apiproxy2.niao.fun".into(), "apiproxy3.niao.fun".into()];
+        a.domain_upstreams = vec![
+            homewaf_config::DomainUpstream {
+                domains: vec!["apiproxy.niao.fun".into()],
+                upstreams: vec![upstream()],
+            },
+            homewaf_config::DomainUpstream {
+                domains: vec!["apiproxy2.niao.fun".into()],
+                upstreams: vec![upstream()],
+            },
+        ];
+        let router = Router::build(vec![a], false).unwrap();
+
+        // 同一端口、同一应用，两个域名各自命中自己的域名级上游
+        let hit = router.resolve("apiproxy.niao.fun", 65352, "/x").unwrap();
+        assert_eq!(hit.domain_upstream_index, Some(0));
+        let hit = router.resolve("apiproxy2.niao.fun", 65352, "/x").unwrap();
+        assert_eq!(hit.domain_upstream_index, Some(1));
+
+        // 没配域名级上游的别名回落应用默认上游
+        let hit = router.resolve("apiproxy3.niao.fun", 65352, "/x").unwrap();
+        assert_eq!(hit.domain_upstream_index, None);
+
+        // 端口只负责收连接，换端口不影响域名分流
+        let hit = router.resolve("apiproxy2.niao.fun", 443, "/x").unwrap();
+        assert_eq!(hit.domain_upstream_index, Some(1));
+    }
+
+    #[test]
+    fn domain_upstream_wildcard_and_priority() {
+        let mut a = app("api", "a.niao.fun", vec![route("/")]);
+        a.domains.aliases = vec!["*.api.niao.fun".into()];
+        a.domain_upstreams = vec![
+            homewaf_config::DomainUpstream {
+                domains: vec!["*.api.niao.fun".into()],
+                upstreams: vec![upstream()],
+            },
+            homewaf_config::DomainUpstream {
+                domains: vec!["v2.api.niao.fun".into()],
+                upstreams: vec![upstream()],
+            },
+        ];
+        let router = Router::build(vec![a], false).unwrap();
+
+        // 精确优先于通配
+        assert_eq!(
+            router
+                .resolve("v2.api.niao.fun", 80, "/")
+                .unwrap()
+                .domain_upstream_index,
+            Some(1)
+        );
+        // 一级通配命中
+        assert_eq!(
+            router
+                .resolve("v3.api.niao.fun", 80, "/")
+                .unwrap()
+                .domain_upstream_index,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn empty_domain_upstream_falls_back_to_default() {
+        let mut a = app("api", "a.niao.fun", vec![route("/")]);
+        a.domain_upstreams = vec![homewaf_config::DomainUpstream {
+            domains: vec!["a.niao.fun".into()],
+            // 空上游 = 显式回落，不应产生一个"选不到上游"的索引
+            upstreams: vec![],
+        }];
+        let router = Router::build(vec![a], false).unwrap();
+        assert_eq!(
+            router
+                .resolve("a.niao.fun", 80, "/")
+                .unwrap()
+                .domain_upstream_index,
+            None
+        );
     }
 
     #[test]

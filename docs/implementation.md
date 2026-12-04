@@ -288,7 +288,7 @@ tls:
 
 - 用 `TlsSettings::intermediate(cert, key)` 加载证书，`enable_h2()` 设置 ALPN 为 `h2, http/1.1`
 - **`TlsSettings` 不实现 `Clone`**，每个监听地址各自构造一次（证书通常只读 1-2 次，开销可忽略）
-- 校验层：`tls_listen` 非空但缺 `cert`/`key` 时直接报错；只配一个也报错
+- 校验层：`cert` 与 `key` 必须成对；`tls_listen` 非空且两者都为空是合法状态（数据库模式证书来自证书库，空库先起监听器再上传，解析器热生效）
 
 **导入路径的坑**：`pingora::listeners::TlsSettings` 是私有的，必须用 `pingora::listeners::tls::TlsSettings`（`tls` 子模块才是 `pub mod`）。
 
@@ -1676,6 +1676,99 @@ applications:
 用 `tracing_appender::non_blocking` 的 **lossy 模式**：队列满了丢弃新日志而不是阻塞。极端压力下宁可丢日志也不能拖慢转发。
 
 代价是 `kill -9` 时队列里的日志会丢；正常退出（SIGTERM）时 `WorkerGuard` 会 flush，不丢。所以 guard 必须 hold 到进程结束，不能提前 drop。
+
+### 3.34 ACL 判定流水线：硬封 → 白名单 → 内网 → 路由
+
+**问题**：原来的顺序是「白名单 → 黑名单 → 内网 → 订阅」，没有“最高优先级、谁也推翻不了”的一档，
+也只有一个默认放行的模式。结果是：真出事（主机失陷、正在被打）时，管理员要么临时关站，要么
+指望黑名单压过白名单——而白名单是刻意设计成压过黑名单的。
+
+**现在的顺序**（`crates/acl/src/lib.rs`，第一条命中即返回）：
+
+| # | 阶段 | 命中结果 | 能否被推翻 |
+|---|---|---|---|
+| 0 | 硬封 `action: block` | 拒绝（路由前就断） | 不能，白名单也救不了 |
+| 1 | 应用白名单 | 放行并跳过检测/封禁 | — |
+| 2 | 应用黑名单 | 403 | — |
+| 3 | 全局白名单 | 放行并跳过检测/封禁 | — |
+| 4 | 全局黑名单 | 403 | — |
+| 5 | 内网网段 | 按 `private_network.action` | — |
+| 6 | 订阅黑名单 | 403（内网除外） | — |
+| 7 | 默认策略 | `acl.mode` | — |
+
+三处刻意的设计：
+
+**（1）硬封排在白名单之前。** 硬封是“这台机器已经失陷 / 正在打你”的终局判断，
+不该被一条顺手加的 `allow 192.168.0.0/16` 救回来。普通黑名单仍然让位于白名单——
+那才是日常运维里更常见的诉求（“这台机器是扫描器，但它是我们的监控探针”）。
+
+**（2）硬封在路由之前判。** `Acl::precheck(ip)` 只看全局硬封，接在真实 IP 还原之后、
+`router.resolve` 之前：
+
+```rust
+if let Some(reason) = state.acl.precheck(ip) {
+    // 不解析 Host、不匹配路由、不拼日志字段，直接 403
+}
+```
+
+应用级硬封（`scope: nas`）没法在这里判——那时还不知道是哪个应用，由路由后的
+`acl.check(ip, Some(&app.id))` 补判。两层用的是同一张 `PrefixMap`，语义一致。
+
+**（3）`acl.mode` 决定“都没命中”时怎么办。** `blacklist`（默认）放行，
+`whitelist` 拒绝且只放行白名单与内网。后者是给“不想维护黑名单”的部署用的：
+黑名单是无限集合，白名单是有限集合，家庭/小团队场景下只维护白名单更省事。
+内网优先于默认拒绝，所以切到白名单模式不会把局域网设备一起关在门外
+（除非显式把 `private_network.action` 设成 `normal`）。
+
+**黑名单运维的四个省事办法**（按省事程度排序）：
+
+| 办法 | 适用 | 机制 |
+|---|---|---|
+| `acl.mode: whitelist` | 来源固定（家里/公司） | 不写黑名单，只写白名单 |
+| 自动封禁 `auto_ban` | 通用 | 检测命中累计到阈值，按 5m/30m/2h/24h 递增封 |
+| `ip_groups` 订阅 | 有公开情报源 | 定时拉取 + 护栏校验 + 失败保留旧数据 |
+| `acl.rule_files` | 自建封禁表 | 一行一个 CIDR 的文本文件，脚本覆盖即生效 |
+
+**`acl.rule_files` 的细节**：
+
+- 格式复用订阅解析：`#` / `;` 注释、裸 IP 自动补 `/32`、支持 JSON 与雷池分享格式；
+- 相对路径按**配置文件所在目录**解析；数据库模式没有配置文件，按进程工作目录；
+- 文件读不到 → **整次重载失败**，保留旧状态。静默当空名单等于悄悄收回封禁；
+- 名单里的 `/0` 一律丢弃：白名单 `/0` 等于关防护，硬封 `/0` 等于关站；
+- 规则 id 形如 `file:{文件序号}:{行号}`，事件里能直接定位到是哪份名单的哪一行。
+
+**条件规则也有硬封（`action: 4`）。** 控制台「黑白名单」实际写的是条件规则
+（`settings.custom_rules`），YAML 里的 `acl.rules` 在数据库模式下会被
+`migrate_legacy_acl` 迁移过去。迁移时 `action: block` 映射成 4，不能降级成 1——
+否则硬封会退化成普通拦截，白名单又能推翻它。
+
+求值器改成单趟扫描 + 按优先级出结果，而不是「遇到 allow 就返回」：
+
+```rust
+match rule.action_kind() {
+    Block => hard_block = hard_block.or(Some(label)),   // 继续扫，不提前返回
+    Allow => allow = allow.or(Some(label)),
+    ...
+}
+if let Some(name) = hard_block { return Some(Block(name)); }
+```
+
+**`acl.mode=whitelist` 与条件规则白名单的关系。** 未命中 IP 白名单是一档
+**软拒绝**：`server.rs` 先把它挂起（`pending_whitelist_deny`），等条件规则判完——
+命中条件白名单就放行，否则才 403。不这么做的话，界面上写的白名单在
+白名单模式下会集体失效，用户完全无法理解。
+
+**测试**（`cargo test -p homewaf-acl`）：
+
+| 用例 | 断言 |
+|---|---|
+| `hard_block_beats_whitelist` | 同 IP 同时命中 allow 与 block → Deny(HardBlock) |
+| `precheck_ignores_allow_and_deny` | 路由前只认硬封 |
+| `app_scoped_block_only_hits_that_app` | `scope: nas` 的硬封不影响其他应用 |
+| `whitelist_mode_denies_unlisted` | 未命中白名单 → Deny(NotAllowlisted) |
+| `whitelist_mode_still_allows_private_network` | 内网仍放行；`normal` 时落到默认拒绝 |
+| `rule_file_is_loaded_with_comments_and_bare_ips` | 注释/裸 IP 可用，`/0` 被丢弃 |
+| `missing_rule_file_is_an_error` | 文件缺失 → Err，不静默放行 |
 
 ---
 

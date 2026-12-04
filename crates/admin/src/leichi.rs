@@ -875,6 +875,7 @@ fn map_app(site: &Value) -> Result<Application, String> {
         },
         listen_ports,
         upstreams,
+        domain_upstreams: Vec::new(),
         routes: Vec::new(),
         tls: TlsModeConfig {
             mode: if has_ssl { TlsMode::Auto } else { TlsMode::Off },

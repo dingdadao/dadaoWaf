@@ -555,8 +555,8 @@
 
 ### 远期遗留（差距分析中未排期）
 
-- 控制台登录鉴权、多用户
-- ACME 自动证书（多证书 SNI 已在 #18 实现）
+- 控制台登录鉴权已交付（会话 + 失败限流 + TOTP）；多用户与权限仍待排期
+- ACME 自动证书（多证书 SNI 与控制台登录已在 #18 / 后续任务实现）
 - 告警通知（Webhook/邮件）
 - Bot 识别 / JA4 指纹
 - 静态资源缓存
@@ -1052,3 +1052,556 @@ BOT 评分（直接给分）。检测规则命中只走 `BanTable::record(blocki
 拦截类规则「先封再挑战」是现有结构的必然：封禁分 1:1 累积、50 分触发，
 比风险分快 5 倍。若希望「先挑战、屡犯才封」，需要把 `acl.auto_ban.trigger_score`
 抬到 150+ 或更高；只记录类规则不受影响，现在会正常升级到挑战。
+
+## 2026-11-09 域名 vhost 需求落地 + 生产部署（10.0.0.31）
+
+### 变更内容
+
+- 需求单 `docs/requirement-domain-vhost.md`：确认「多个子域名共用同一端口」是既有能力
+  （Host/:authority 路由 + SNI 选证书），补齐可跑示例 `configs/domain-vhost.yaml` 与端到端回归。
+- 修复两处会阻断同端口多域名配置的缺陷：
+  1. 控制台 `validate_app` / `check_listen_ports` 原先拒绝「同一动态端口被多个应用声明」，
+     且把本 WAF 自己起的动态监听器误判为外部进程占用；改为同端口 + TLS 模式一致即放行，
+     模式不一致明确报错。
+  2. `config::validate` 新增 `validate_shared_listen_ports`：动态端口混用 `auto/manual` 与 `off`
+     时给出带字段路径的 warning（静态 80/443 跳过）。
+- `validate_tls` 不再因 `tls_listen` 非空且缺 `tls.cert/key` 直接报错（DB 模式证书来自证书库，
+  空库先起监听器、控制台上传后 SNI 热生效）。
+- 口径同步：`homewaf route` 未命中改为 403；README / functional-spec / implementation /
+  gap-analysis / PRD 里「多证书 SNI / 控制台登录未实现」「444」等过时描述改为实际行为；
+  `crates/router/src/path.rs` 文档注释归位修掉 clippy `doc_lazy_continuation`。
+
+### 质量门禁
+
+- `cargo fmt --all -- --check` 通过。
+- `cargo test --workspace`：**720 通过 / 0 失败**（新增 `multiple_domains_share_one_listen_port`
+  端到端用例与 config/admin 单测）。
+- `cargo clippy --workspace --all-targets -- -D warnings`：**0 警告**。
+- 构建：`cargo zigbuild --release --target x86_64-unknown-linux-gnu -p homewaf`，
+  Zig 0.17.0 / cargo-zigbuild 0.24.0；产物 18 392 448 B，
+  `sha256 edafce822ff6394da33b6ac6b49cf351cf44ae07d6da8157bb16cf31beed1f38`。
+  基线提交 `57e9ba0`（工作区含上述未提交改动）。
+
+### 部署过程
+
+- 本机 `~/.ssh/waf` 别名与密钥在 11-09 14:16 的 ssh config 重写中丢失；改用
+  `ssh h11`（10.0.0.11 root）上保留的 `Host waf` + `/root/.ssh/id_ed25519` 跳板通道，
+  `scp` 经 h11 中转。本机直连 10.0.0.31:22 仍被拒，跳板可免密登录。
+- 上线前用 `sqlite3.Connection.backup()` 复制 190 MB 生产库到候选实例
+  （18080 / 18443 / 19443，清空副本里的 `listen_ports` 避免抢端口），12 个应用的
+  HTTP/HTTPS Host 分流、控制台全部符合预期，0 ERROR / 0 panic。
+- 备份 `/opt/homewaf/backups/20261109-170722/`：`homewaf.db`（sqlite backup API）、
+  `db-wal` / `db-shm`、旧二进制 `homewaf.prev`（`sha256 f55f2273…`）、新二进制副本。
+- 替换顺序：传 `homewaf.new` → `systemctl stop` + `pkill -9 -x homewaf` → `mv` → `start`。
+  替换后二进制 sha256 与本地一致；服务 `active`，PID 246075 → 859124，RSS 约 111 MB。
+
+### 生产验证（17:10，回环直连）
+
+- 单端口 80 按 Host 分流 12 个域名：`fn/pve/home/cf/waf/cretd/dns` 200，
+  `apiproxy` 404、`ddoh` 404、`mnemosyne` 401 均为上游自身响应，
+  `apiproxy2` 302（上游跳转），未配置 `evil.com` 403。
+- 443 按 SNI/Host：`fn/waf/home/cretd/cf` 全 200；9443 控制台 200。
+- 监听端口与 DB 声明完全一致：`80/443/9443/5667/8443/8878/13789/65351/65352/65353`；
+  历史文档里的 8006 在部署前就已不再声明，不是本次回归。
+- 所有启用应用的 `tls.mode` 均为 `auto`，无动态端口 TLS 混用；`bans=0`。
+- 重启后 journal 338 行：**真 ERROR 0 / panic 0**（WARN 3 条为 IP 组订阅护栏 keep-last 与
+  未配置域名拒绝），真实公网流量正常：`ddoh.niao.fun` DNS-over-HTTPS 200、
+  `apiproxy.niao.fun` 长请求 200、真实 IP 还原与 JA4 指纹字段正常落日志。
+- 注意：首轮回环探测伪造 `203.0.113.9` 走 `xxxxxxx-Real-Forwarded-For`，命中公共黑名单
+  导致全 403；去掉伪造头后复测正常，属 ACL 预期行为，不是部署故障。
+
+### 回滚
+
+```bash
+ssh h11 'ssh waf "
+  systemctl stop homewaf;
+  cp /opt/homewaf/backups/20261109-170722/homewaf.prev /opt/homewaf/bin/homewaf;
+  systemctl start homewaf"'
+# 需要连库一起回滚时，同目录的 homewaf.db 用 sqlite backup API 恢复（WAL 模式下勿直接 cp）
+```
+
+## 2026-11-09 控制台补齐「域名转发」可视化
+
+用户反馈上一轮生产部署「UI 里看不出差异」——前几轮只改了后端校验、文档与示例，
+控制台没有任何可见落点。本轮补上：
+
+- 侧栏「防护」组新增 **域名转发** 菜单（带接入域名数徽标），页面按端口分组展示
+  `客户端 → :80/:443 → Host/SNI → 应用 → 上游 → 证书` 链路；同端口挂多个域名时显示
+  「同端口 N 域」，动态端口混用 TLS 模式直接给警示；顶部 6 个 KPI。
+- 新增 `GET /api/vhosts`（`crates/admin/src/lib.rs` `build_vhost_data` 纯函数）：
+  数据来自 `RuntimeState.router.apps()` 与证书库，展示当前真正生效的路由；
+  「任意端口」应用在静态 80/443 上展开显示，动态端口只给计数避免刷屏；
+  证书状态按精确 SAN → 一级通配 → 默认证书复刻 `CertMap::resolve`。
+- 「防护应用」卡片在共享端口上追加「同端口 N 域」徽标，页面域名可点击直达应用详情。
+- 校验/测试：`cargo test --workspace` **724 通过 / 0 失败**，`clippy` 0 警告，
+  前端 `node --check` + Node 桩渲染验证 8 项标记；新增 4 条聚合单测。
+- 修正：静态端口的协议标签看 `server.listen` / `tls_listen` 集合，不看应用
+  `tls.mode=auto`（auto 只是证书自动匹配，不代表 :80 跑 TLS）。
+- 构建部署：产物 18 460 304 B，
+  `sha256 3691e9b8d3c026c6e37bee444c45d63e9437970b84075205454ece9c12ed2a6b`；
+  备份 `/opt/homewaf/backups/20261109-175113/`（旧二进制 `f4f4d12a…`），
+  PID 859124 → 868664 → 870621，服务 `active`。
+- 生产验证：免登录 HTML 300 117 B，`data-page="vhosts"` / `域名转发总览` /
+  `vhost-summary` / `vhost-groups` 全部存在；重启后 **0 ERROR / 0 panic**；
+  用生产库副本（保留 12 应用 / 1 证书 / 全部 `listen_ports`，端口映射到 18086/18087）
+  实测 `/api/vhosts`：`80/443` 各挂 12 个域名、`shared_ports=2`、`has_sni=true`、
+  `cert=wildcard`，其余 7 个动态端口各 1 个域名，分组与协议标签正确。
+
+
+## 2026-11-09 修正需求理解：应用内「域名级上游」
+
+上一轮把「多个域名」做成了 `域名 → 应用` 的多 vhost + 控制台总览页，
+但用户要的是 **一个应用内多个域名各去各的源站**：
+
+```text
+:65352  ← Host: apiproxy.niao.fun   → http://10.0.0.14:7863
+        ← Host: apiproxy2.niao.fun  → http://10.0.0.14:7862
+```
+
+原模型里同一应用的所有域名共用一个 `upstreams` 池，做不到这点。本轮补上
+`Application.domain_upstreams`：
+
+- **配置**：`DomainUpstream { domains: Vec<String>, upstreams: Vec<Upstream> }`；
+  域名支持精确 / `*.` 一级通配 / `~` 正则（需 `--allow-regex`）。
+- **优先级**：路由专属上游 > 域名级上游 > 应用默认上游。
+- **路由**：`crates/router/src/domain.rs` 新增 `DomainUpstreamMatcher`（与应用级
+  `DomainMatcher` 同一套优先级），`Resolved.domain_upstream_index` 带出命中项。
+- **上游池**：`AppPool.domain_upstreams` + `set_of_in()` 统一寻址，
+  `select/select_retry/acquire/release/mark_failure/mark_success` 全部加
+  `domain_index`；域名级上游单独成池，某域名源站挂了不拖累默认上游。
+- **健康检查**：`ProbeTarget.domain_index`，域名级上游也参与主动探测与被动摘除。
+- **校验**：`validate_domain_upstreams()` 要求域名属于该应用（主域名/别名）、
+  不重复、上游非空（空则 warning 提示回落）；控制台 `validate_app` 同规则。
+- **控制台**：应用「转发规则」页新增「按域名指定上游」表格（域名逗号分隔、
+  上游用 `地址:端口` 简写）；`/api/vhosts` 每条域名显示自己的源站并标「专属源站」。
+- **CLI**：`homewaf route` 打印 `域名级上游: #N ← 域名` 与实际源站；
+  `validate` 的上游计数含域名级上游；`print_upstreams` 改用 `target()` 展示，
+  修掉 `http://http://` 重复 scheme。
+- **测试**：`cargo test --workspace` **737 通过 / 0 失败**（连跑三轮稳定），
+  `clippy --workspace --all-targets -- -D warnings` 0 警告。新增：
+  e2e `per_domain_upstreams_in_one_app`（真起进程 + 4 个 Host 断言）、
+  router 3 条、upstream 2 条（优先级 / 健康隔离）、config 4 条、
+  admin 3 条（专属源站展示 / 保存校验 ×2）。
+- **顺手修**：e2e 里 `Upstream::start` 由「先 `free_port()` 再 bind」改成
+  「bind 0 端口再读回」，消除并行用例的端口竞争导致的随机失败。
+- **实跑**：`serve --listen 127.0.0.1:65352` + 两个本地回显上游，结果
+  `apiproxy.niao.fun → 7863`、`apiproxy2.niao.fun → 7862`、
+  未配域名级上游的别名 → 默认 7863、`evil.com → 403`。
+  示例配置见 `configs/domain-upstreams.yaml`。
+
+### 控制台编辑入口补齐（同日追加）
+
+上一轮只在「转发规则」页签加了表格，但用户找不到入口。本轮：
+
+- 「域名转发」总览页每条域名下加「配置域名映射 →」，直达该应用「转发规则」页签
+  （`editDomainUpstreams()` + `openAppDetail(id, tab)`）。
+- 「基本信息」的别名域名输入框下加提示：多个域名要各自回源时先加别名，
+  再到「转发规则 → 按域名指定上游」配对。
+- 域名映射表格的域名输入框挂 `datalist`（列出主域名 + 别名，免手打）；
+  保存前前端先校验域名必须属于本应用，避免后端报错来回折腾。
+- 修 `build_vhost_data`：有静态监听端口时不再单列「任意端口」组，
+  否则同一批域名在页面上出现两次（「同端口 3 域」被重复计算）。
+- 无头 Chrome 实测：DOM 断言表格 2 行映射 / 3 个可选域名 / 总览页单分组；
+  保存改上游 → `/api/vhosts` 与真实请求同步变化；截图存 `docs/screenshots/`。
+- `cargo test --workspace` **738 通过 / 0 失败**，clippy 0 警告。
+
+### 「域名转发」页改成可直接编辑（同日追加）
+
+用户反馈「没看到怎么转发」——总览页只能看，改映射要先进应用找页签。本轮把
+配置入口搬到用户找的地方：
+
+- 「域名转发」页顶部换成**可编辑转发表**：一行一个域名，列是
+  `进来的域名 / 监听端口 / 归属应用 / 转发到（后端地址）`，每行带「保存」。
+  清空即回落应用默认上游，配了专属源站的额外给「清除」按钮。
+- 新增 `POST /api/vhosts/forward`（`set_domain_forward`）：只改单个域名的
+  `domain_upstreams` 条目，其余应用配置不动；校验域名必须属于该应用，
+  改完同步重建运行态，失败回滚。
+- 新增 `parse_upstream_spec()`：把 `地址:端口` / `http://地址:端口` /
+  `http://[::1]:8080` 简写还原成完整 `Upstream`（含单测）。
+- 「+ 新增转发」弹窗：选应用 → 域名下拉（只列该应用主域名/别名）→ 填后端。
+- `VhostEntry` 增加 `default_upstream` 与 `listen_ports`，表格能把
+  「跟随应用默认」的占位显示成真实默认上游。
+- 前端把 `/api/vhosts` 的分组拍平去重成一行一个域名（静态端口展开 +
+  任意端口会让同一域名出现多次）。
+- 实跑：表格改 `apiproxy3.niao.fun → 7863` 保存后，`curl` 立刻返回
+  `backend-7863`；接口改成 7862 立刻返回 `backend-7862`。
+- `cargo test --workspace` **739 通过 / 0 失败**，clippy 0 警告。
+
+### 转发规则页：改成运营可直接配（同日最终版）
+
+用户反馈「没有地方配置，就是不同域名转发到不同上游，这么简单」。之前把它做成了
+应用的一个子字段，运营必须先建应用、加别名、再进页签——业务上走不通。
+
+- 侧栏「域名转发」改名 **转发规则**，页面就是一张规则表：
+  `域名 | 监听端口 | 转发到（上游） | 归属应用 | 保存/删除`。
+- 「+ 新增转发规则」弹窗只要三个字段：域名、转发到、监听端口（可选）。
+  **空库也能直接加**：域名没被接管就自动建应用（id 由域名生成），
+  转发地址同时作为应用默认上游。
+- 单域名应用直接写 `upstreams`，不再产生「专属上游 + 默认上游」两条一样的记录。
+- 新增 `POST /api/vhosts/forward/delete`：删规则时应用只剩这一个域名就删应用，
+  否则摘别名 + 清专属上游；删的是主域名则提升第一个别名。
+- 新增 `app_id_from_host()`（含单测）：域名 → 合法应用 id。
+- 实跑：空库加两条规则 → 两个域名分别回源 7863/7862；删一条 → 该域名 403，
+  应用自动回收，另一条不受影响。
+- `cargo test --workspace` **740 通过 / 0 失败**，clippy 0 警告。
+
+## 2026-11-10 生产部署：转发规则页（域名 → 上游）
+
+用户反馈生产上看不到「转发规则」，确认是生产仍跑 11-09 17:51 的旧二进制
+（`sha256 3691e9b8…`，无 `domain_upstreams`）。本轮构建并上线。
+
+### 构建
+
+- `cargo build --release -p homewaf`（macOS 本地验证）：15 184 976 B，
+  `sha256 7ca68220d69aa41b3d92a8bd2f72da441189f8259324f9a383f34609cec83245`
+- `cargo zigbuild --release --target x86_64-unknown-linux-gnu -p homewaf`（生产）：
+  18 606 544 B，
+  `sha256 f43112725b9b67e5a764d336dc0cb01197b1a40c85459de5bdd68cf3b083a2bf`
+
+### 上线前候选验证（18080 / 19443，生产库副本）
+
+- 生产库用 `sqlite3.Connection.backup()` 复制到 `/opt/homewaf/tmp/candidate.db`，
+  清空副本里 12 个应用的 `listen_ports`，避免抢 5667/8443/65352 等端口。
+- 候选实例：控制台 200 / 311 121 B，含「新增转发规则」×3、「按域名指定上游」×2；
+  `/api/vhosts`、`/api/vhosts/forward`、`/api/vhosts/forward/delete` 均已注册
+  （401/422，不是 404）。
+- 按 Host 分流与生产一致：`apiproxy` 404（上游自身）、`apiproxy2` 200、
+  `waf`/`fn` 200、未配置 `evil.com` 403。
+
+### 替换
+
+- 备份 `/opt/homewaf/backups/20261110-090003/`：旧二进制 `homewaf.prev`
+  （`3691e9b8…`）、`homewaf.db`（226 MB，sqlite backup API）、`db-wal` / `db-shm`。
+- 替换脚本 `/tmp/waf-deploy.sh`：`systemctl stop` → `pkill -9 -x homewaf` →
+  `install -m 755` → `systemctl start`。
+- 结果：`installed sha` 与本地一致 `f4311272…`，`active`，PID 870621 → 1084672。
+
+### 生产验证
+
+- 控制台 `/`：200，339 573 B；含「新增转发规则」×3、「按域名指定上游」×2、
+  「转发到（上游）」×1、`data-page="vhosts"` ×2。
+- 接口：`/api/vhosts` 401、`/api/vhosts/forward` 422、`.../forward/delete` 422（均已注册）。
+- `:80` 按 Host：`apiproxy` 404、`apiproxy2` 200、`waf`/`fn`/`home` 200、`evil.com` 403。
+- `:443` SNI 握手：`waf` / `apiproxy` / `fn` 均成功。
+- `journalctl -u homewaf --since -6min`：**ERROR 0 / panic 0**。
+
+### 回滚
+
+```bash
+ssh h11 'ssh waf "
+  systemctl stop homewaf;
+  cp /opt/homewaf/backups/20261110-090003/homewaf.prev /opt/homewaf/bin/homewaf;
+  systemctl start homewaf"'
+```
+
+### 教训
+
+`pkill -f "homewaf.new serve ..."` 会匹配到执行脚本自身的命令行，把 ssh 会话一起杀掉，
+导致备份脚本半途中断（目录建了、文件没拷）。改成精确进程名（`pkill -9 -x homewaf`）
+或按端口找 PID。
+
+## 2026-11-10 收敛入口：删掉独立「转发规则」页，域名映射补协议
+
+用户反馈两点：① 域名映射只能填 `地址:端口`，没法选协议，而上面的上游表有协议列；
+② 侧边栏那个「转发规则」页是重复的。
+
+- 删除侧边栏菜单项与整页（`data-page="vhosts"`）、新增规则弹窗、
+  `forwardRows` / `renderForwardTable` / `openForwardEditor` 等前端逻辑；
+  `loadVhosts()` 只保留取数，喂应用卡片上的「同端口 N 域」徽标。
+- 「按域名指定上游」表格改成与上游表同构的五列：
+  `域名 | 地址 | 端口 | 协议 | 删除`，协议下拉支持 http/https/ws/wss/grpc。
+- 新增 `splitUpstream()`：库里存成 `http://10.0.0.14:7863` 的历史配置，
+  渲染时拆成地址 + 端口 + 协议，避免地址框里带 scheme 与协议列重复。
+- 一条规则多个上游时，第一个可编辑，其余存进 `data-extra` 原样带回，不丢负载均衡配置。
+- 实跑（本地 + 生产）：把 `apiproxy2.niao.fun` 改成 `https` / `8443` 保存 →
+  `/api/apps` 读到 `scheme=https, port=8443`；改回 `http` / `7862` 保存 → 还原。
+- `cargo test --workspace` **740 通过 / 0 失败**，clippy 0 警告。
+
+### 生产部署（09:11）
+
+- 构建 `cargo zigbuild --release --target x86_64-unknown-linux-gnu -p homewaf`：
+  18 594 256 B，`sha256 dfe60553dafe53c01e2df229d444773a33ac1a6e646c07142712e833ff704ae8`。
+- 备份 `/opt/homewaf/backups/20261110-0910/`：旧二进制 `f4311272…` + `homewaf.db`（226 MB）。
+- 替换后 `active`，PID 1084672 → 1087248。
+- 生产验证：控制台 200 / 328 770 B；`data-page="vhosts"` 已不存在；
+  `data-duf="scheme"/"addr"/"port"` 各 1 处；`:80` 分流 `apiproxy` 404、
+  `apiproxy2` 200、`waf`/`fn` 200、`evil.com` 403；重启后 ERROR 0 / panic 0。
+
+## 2026-11-10 转发规则排版统一 + 代理效果测试 + 再次上线
+
+用户反馈「排版有点乱」，并要求「单元测试一下这种代理有没有效果」。
+
+- 排版：转发规则页签拆成三个带边框分区（应用默认上游 / 按域名转发 /
+  负载均衡与健康检查）；两张表统一 `.up-table` + `table-layout: fixed` + `colgroup`；
+  地址列统一走 `splitUpstream()`（`http://10.0.0.14:7863` → 地址+端口+协议）；
+  保存用 `upstreamKey()` 找回旧权重/备份；空表给占位行。
+- 测试：新增 `domain_upstream_https_selects_tls_peer`（协议生效 → `tls=true`、
+  SNI 正确）、`domain_upstream_weight_and_backup_are_honored`（域名维度负载均衡）、
+  e2e `per_domain_upstream_precedence_end_to_end`（真进程验证
+  路由 > 域名 > 默认 的优先级）。
+- 回归：`cargo test --workspace` **743 通过 / 0 失败**，clippy 0 警告。
+
+### 生产部署（09:18）
+
+- 产物 18 598 352 B，
+  `sha256 88b7d0d8f15cec54a5045148a75edb6bdc396514c52d50358ec9a7fe6379fc4e`。
+- 备份 `/opt/homewaf/backups/20261110-0917/`（旧二进制 `dfe60553…` + 226 MB 库）。
+- **坑**：`systemctl stop homewaf` 返回「Job for homewaf.service canceled.」，
+  在 `set -e` 脚本里直接中断，导致 `install` 没执行、生产仍跑旧二进制（服务未中断）。
+  改为 `stop --no-block` + 轮询 `pgrep` + `pkill -9` 兜底 + `start --no-block`，
+  并校验「进程确实没了」再安装。
+- 替换后 `active`，PID 1089326 → 1089674，80/443/9443 均在监听。
+- 生产验证：控制台 200 / 330 570 B；`class="fw-sec"` ×2、`up-table` ×11、
+  「按域名转发」×2、「应用默认上游」×1；旧侧栏菜单已不存在；
+  `:80` 分流 `apiproxy` 404、`apiproxy2` 200、`waf`/`fn` 200、`evil.com` 403；
+  重启后 ERROR 0 / panic 0。
+
+## 2026-11-10 apiproxy3 转发排查：非法上游地址会 panic 掉进程
+
+用户要求实测 `apiproxy3.niao.fun`（归属 `app-12`）是否转发。
+
+### 现象
+
+- 规则存在：`app-12` 的 `domain_upstreams` 里 `apiproxy3.niao.fun → 10.0.0.0.4:3065`。
+- 实测 `Host: apiproxy3.niao.fun` → **503**，日志 `WARN 无可用上游，返回固定错误页 app=app-12`。
+- 根因：地址写错了一段（`10.0.0.0.4` 应为 `10.0.0.14`），DNS 解析失败。
+
+### 更严重的问题：解析失败会让进程 panic
+
+`pingora-core 0.9.0` 的 `HttpPeer::new()`：
+
+```rust
+let mut addrs_iter = address.to_socket_addrs().unwrap(); //TODO: handle error
+let addr = addrs_iter.next().unwrap();
+```
+
+任何解析失败 → panic 整个 worker 线程 → `code=killed, status=6/ABRT` →
+systemd `Scheduled restart job`。也就是**一个写错的上游地址就能把服务打挂并循环重启**。
+
+### 修复
+
+1. `crates/proxy/src/upstream.rs`
+   - `Slot::new()` 进池前用 `looks_like_broken_ip()` 剔除非法地址并记 ERROR，
+     不进入上游池（`total_upstreams` 不再计入）。
+   - 新增 `resolve_peer_addr()`：自己解析 `host:port`，失败返回 `None`。
+2. `crates/proxy/src/server.rs` `upstream_peer()`：先用 `resolve_peer_addr()` 解析，
+   失败返回普通错误（502），不再把无法解析的字符串交给 pingora。
+3. `crates/config/src/validate.rs`
+   - 新增 `looks_like_broken_ip()`：只对「全是数字和点却不是合法 IPv4」判定，
+     `nas.lan` / `api-1.example.com` / `[::1]` 不误报。
+   - `validate_upstreams()` 命中时给 **warning**（不能 error：库里已有坏地址时
+     硬报错会让整个服务起不来）。
+4. `crates/admin/src/lib.rs` `validate_app()`：控制台保存时直接 **拒绝**，
+   提示「看起来像 IP 但格式不对（多段或超范围）」。
+
+### 测试
+
+- `broken_ip_lookalike_is_detected`（配置层判定，含合法值不误报）
+- `broken_upstream_addr_warns_but_does_not_block_load`（warning 不阻断启动）
+- `broken_ip_upstream_is_skipped_not_panicking`（进池剔除 + 回落默认上游）
+- `resolve_peer_addr_rejects_broken_host`
+- `validate_app_rejects_broken_ip_upstream`（保存拦截）
+
+`cargo test --workspace` **748 通过 / 0 失败**，clippy 0 警告。
+
+### 部署与数据修复（09:43）
+
+- 产物 18 602 704 B，
+  `sha256 ba2275efd6b53402ed965e7de4ca39e1ad94c4caa1b560bac0173d2b47077f5a`。
+- 备份 `/opt/homewaf/backups/20261110-0940/`（旧 `5fdb41ff…` + 226 MB 库）。
+- 替换后 `active`，PID 1092111 → 1096287 → 1096565（第二次是改数据后重启）。
+- 修库：把 `app-12` 的 `domain_upstreams[0].upstreams[0].addr`
+  `10.0.0.0.4` → `10.0.0.14`（`UPDATE applications SET body=?`）。
+- 结果：`apiproxy.niao.fun` 404（上游自身）、`apiproxy2.niao.fun` 200、
+  `apiproxy3.niao.fun` 200（`upstream=10.0.0.14:3065`）、`evil.com` 403、
+  控制台 200；**panic 0**，唯一 ERROR 是修复前那次记录。
+
+### 回滚
+
+```bash
+ssh h11 'ssh waf "
+  systemctl stop homewaf;
+  cp /opt/homewaf/backups/20261110-0940/homewaf.prev /opt/homewaf/bin/homewaf;
+  systemctl start homewaf"'
+```
+
+---
+
+## 2026-11-24 · 控制台视觉重构（Shopify 编辑体主题）
+
+**范围**：只改样式（`crates/admin/static/index.html` 的 `<style>`、少量内联样式常量、图表/地图配色常量、登录页版面）。**不动任何接口、请求逻辑、路由与业务分支**；所有类名、id、data 属性、事件绑定保持原样，`grep` 校验过 245 个类名的使用面。
+
+### 两条画布轨道（照 `DESIGN-shopify.md` 的分轨规则）
+
+| 轨道 | 用在哪 | 画布 | 文字 | 按钮 |
+|---|---|---|---|---|
+| 事务轨（浅） | 控制台主体：侧栏、顶栏、全部页面、卡片、表格、表单 | `canvas-cream #fbfbf5` + `canvas-light #ffffff` 卡片 | `ink #000` | 黑实心药丸 / 白底黑描边药丸 |
+| 电影轨（深） | 登录页、防护大屏（含大屏“明亮主题”切回浅色） | `canvas-night #000` + `canvas-night-elevated #0a0a0a` | `#fff` | 白描边药丸、白实心药丸 |
+
+`aloe #c1fbd4` / `pistachio #d4f9e0` 只在浅色轨出场：前者用于“实时连接”KPI 卡与 `防护大屏` 入口按钮（对应规范的 featured 层级），后者用于 `vh-share` 标签与 `.tag.allow`。深色轨不出现绿色。
+
+### 令牌
+
+`:root` 里落全套规范色（`--ink/--paper/--white/--hairline/--shade-30…70/--aloe/--pistachio/--link-cool-*/--link-mint/--night*`）+ 语义色（`--danger/--warn/--ok/--ember`，规范没有红黄绿，监控台必须有，单独成组不参与品牌色）。旧变量名（`--bg/--card/--border/--text/--muted/--accent/--s-*`…）保留为别名，供内联样式与 JS 继续引用，改主题不再是“全局替换十六进制”。
+
+- 展示级 `font-weight: 330/300` + 正字距（96px 标题 2.4px），正文 400/500；字体栈 `Inter Display → Helvetica Neue → PingFang SC`，不引外链字体（内网/公网都可能无外网）。
+- 按钮只有药丸（`--r-pill`），控件高度 `--ctrl-h: 36px` / `--ctrl-h-sm: 30px`，小屏抬到 44px。
+- 浅色卡片用规范 Level 3 多层微阴影的弱化版（10% → 2~3%），深色卡片只留顶部内高光。
+
+### 顺手修掉的样式缺陷
+
+1. **登录页展示级标题被遮罩盖死**：`.modal-mask` 的 `z-index: 80` + 不透明黑底把 `.login-hero` 压在下面（截图验证：hero 区域白色像素 0 → 修复后 1693）。改为登录态遮罩透明，黑底交给 `body.logged-out`。
+2. **小屏内容被压到 128px 宽**：原样式没有任何断点，侧栏固定 236px。新增 1080 / 860 / 720 / 460 四档：≤860px 侧栏转横向导航条、触控目标 44px；≤720px 统计网格单列。
+3. **次要文字对比度不足**：`#a1a1aa`（shade-40）在奶油底上只有 2.6:1。统一把文本色提到 `shade-60 #52525b`（7.4:1），层级改由字号/字重承担；shade-40 只留给占位符与描边。
+4. **多选下拉带原生箭头鬼影、只读输入框不可辨识**：`select[multiple]` 去掉自绘箭头；`input[readonly]` 用 `--paper-soft`。
+5. **favicon 404**：补内联 data-URI 图标，控制台不再每次加载报一条 404。
+
+### 校验（Chrome headless + 计算样式审计）
+
+- 12 个页面 × 4 个宽度（1440/1100/820/420）：**0 处文本对比度低于 4.5:1、0 处横向溢出、0 处文字重叠**。
+- 关键色对：墨黑/奶油 20.2:1、次要文字/奶油 7.4:1、危险红/奶油 7.3:1、薄荷卡标签 6.9:1、link-mint/黑 9.4:1。
+- 交互回归：侧栏切页、统计三页签、系统页签、应用详情 6 页签、多选下拉展开、规则/检测规则/改密模态、大屏开启与明暗切换、登录态切换——无 JS 报错、无 4xx（favicon 已修）。
+
+## 2026-11-25 主题上线（10.0.0.31）
+
+### 构建
+
+- `cargo zigbuild --release --target x86_64-unknown-linux-gnu -p homewaf`（Zig 0.17.0）：
+  **18 745 088 B**，`sha256 f7f962c0507a56fa31b5ae0465d6d61422052084160715d126abff6ad671c2cf`，
+  `ELF 64-bit x86-64`。
+- 产物内嵌校验：`login-hero-title` ×2、`--aloe:` ×1、`小屏落位` ×1。
+
+### 传输（本机直连 10.0.0.31:22 仍不通，走 h11 中转）
+
+`scp` → `h11:/tmp/homewaf.new` → `h11` 再 `scp` → `waf:/tmp/homewaf.new`；
+两跳 `sha256sum` 与本地一致后才继续。部署脚本同样经 h11 中转。
+
+### 备份 `/opt/homewaf/backups/20261125-1005/`
+
+| 文件 | 大小 | sha256 |
+|---|---|---|
+| `homewaf.prev` | 18 602 704 B | `ba2275ef…d2b47077f5a` |
+| `homewaf.db`（sqlite backup API） | 514 961 408 B | `8029a746…5f2be54a` |
+| `homewaf.db-wal` / `-shm` | 4.0 MB / 32 KB | — |
+
+### 替换
+
+`/tmp/waf-deploy.sh`：`systemctl stop` → `pkill -9 -x homewaf`（精确进程名，避免匹配 ssh 会话自身）
+→ `install -m 755` → `systemctl start`。
+结果：`installed sha` = 本地 `f7f962c0…`，`active`，**PID 1096565 → 2723377**，`NRestarts=0`。
+
+### 生产验证（全部 PASS）
+
+- 控制台 `:9443`：200，**344 966 B**；服务端 HTML `sha256 35aac4ab…1321553c` 与本地源文件逐字节一致。
+- 主题标记：`login-hero-title`、`--aloe:`、`小屏落位`、`.nav a.active{background:var(--ink)` 均在；旧 `--bg: #181818` 已消失。
+- 鉴权边界：`/api/apps`、`/api/vhosts`、`/api/stats`、`/api/events`、`/api/bans` 均 401（不是 404）。
+- `:80` 按 Host：`apiproxy` 404、`apiproxy2` 200、`waf` 200、`evil.com` 403。
+- `:443` SNI：`waf` / `apiproxy` / `fn` 握手成功，TLSv1.3，证书 1273 B。
+- `journalctl -u homewaf --since -15min`：**ERROR 0 / panic 0 / warning 0**；转发流量正常（pve、apiproxy 200）。
+- 公网 `https://waf.niao.fun/` 直接打开即新登录页：纯黑画布 1264816 px、卡片 `#0a0a0a` 142339 px、白色文字 7877 px，`hero` 与登录卡无重叠，控制台 JS 0 报错；CSP `default-src 'self'` 与 `X-Frame-Options: DENY` 仍在。
+
+### 回滚
+
+```bash
+ssh h11 'ssh waf "
+  systemctl stop homewaf;
+  cp /opt/homewaf/backups/20261125-1005/homewaf.prev /opt/homewaf/bin/homewaf;
+  systemctl start homewaf"'
+```
+
+### 仍未修（承接 11-24 复盘，功能项，非本次范围）
+
+观察模式横幅与倒计时、证书到期 14/7 天分级、L1–L4 降级横幅、横向移动风险提示、影子模式「若阻断会拦掉多少」。
+
+## 2026-11-25 排查：自动更新证书「被拦截」
+
+**结论：WAF 的证书接口没有被拦，也没有请求打到过它。** 看起来像拦截的是 Certd 侧的「跳过」和一条已禁用旧任务的历史报错。
+
+### 证据链
+
+1. **接口本体（waf 本机，用库里 token）**
+   - `GET /api/open/cert` → 200，nodes=[[19, `*.niao.fun`,`niao.fun`, not_after=1802235838]]
+   - `GET /api/open/cert/19` → 200，crt 5 650 B / key 1 703 B
+   - `POST /api/open/cert {"id":19,"manual":{crt,key}}` → **200 `{"id":19}`**，库内 `updated_at` 刷新、PEM sha 不变（`0c98dde5dc3a`）
+   - 说明写接口通，且 `certIds` 传雷池侧的 1 时会按主域名回落到 #19（`open_upsert_cert` 的 `provided → find_cert_by_primary_domain`）
+2. **边缘不拦**
+   - 经 `https://waf.niao.fun/api/open/cert` POST JSON（含 PEM 私钥体）→ **401**（后端 token 校验），不是 403
+   - `POST /api/UploadSSLCertAPI` multipart（`crt_file`/`key_file`）→ **401**，不是 403
+   - 主机防火墙：`ip saddr 10.0.0.0/8 tcp dport {22,9443} accept`，内网可达
+3. **Certd 侧（10.0.0.14 容器 `certd`）**
+   - access #12 `wafs`：`baseUrl=http://10.0.0.31:9443`，`apiToken` 掩码 `f8…b6`、长度 64，与 WAF 库内 token（`f81…b6`，64 位）一致
+   - 最后一条非 skip 记录：**2026-11-12 14:22 成功**，日志「证书<1>更新成功 / 雷池证书更新完成」
+   - 此后每天 01:04 的 `niao.fun证书自动化` 全是 **skip**（证书未到续期窗口）
+   - 11-06 ~ 11-12 的报错来自 **access #9「雷池」→ `https://10.0.0.14:9443`**（ECONNREFUSED；那台雷池已下线），该 task 现在 `disabled=true`，仍留在流水线里被每次执行到「禁用」
+   - 另一处无关报错：`公网dns` 任务连 `10.0.0.13:22` EHOSTUNREACH
+
+### 时间线
+
+- 证书 `not_after = 2027-02-10 13:03`（剩 77 天）；Let's Encrypt 约在到期前 30 天续期，即 **2027-01-11 起**才会真正推送新证书。
+- 想现在验证：Certd 里对「雷池-更新证书（支持控制台和防护应用）」点手动运行即可；等价路径已用同一 token 打通（上面第 1 条）。
+
+### 建议
+
+1. 删掉或保持禁用 access #9 那条「雷池-更新证书」task，避免以后把历史 ECONNREFUSED 误读成当前故障。
+2. `公网dns`（10.0.0.13:22）如已下线，同样应删/禁用。
+3. 可观测缺口：`/api/open/*` 与 `/api/UploadSSLCertAPI` 的鉴权失败**不写任何日志**，出问题时只能靠 Certd 侧反推。建议补一行 `WARN`（方法 + 路径 + 来源 IP + token 是否匹配），token 本身不入日志。
+
+### 备注（设计内，非故障）
+
+`journalctl` 里的 `订阅加载失败 … 变更幅度 119% 超过阈值 50%` 是 IP 组订阅防投毒护栏在按设计拒绝异常变更。
+
+## 2026-11-25 用 Certd 控制台核对证书部署链路 + 清理失效雷池任务
+
+用户提供 Certd 控制台（`https://cretd.niao.fun` → 走 WAF 的 `lei-4` 应用 → `https://10.0.0.14:7002`，v1.45.0）与账号，
+用浏览器自动化登录后逐项核对，**只做了必要的配置清理，没有触发任何证书申请**。
+
+### 核对结果（无需部署，两侧本来就同步）
+
+| 项 | Certd | HomeWAF |
+|---|---|---|
+| 证书 | `niao.fun` + `*.niao.fun` | 同域名 |
+| 到期 | 2027-02-10 13:03:58 | `not_after=1802235838` = 2027-02-10 13:03:58 |
+| 部署目标 | pipeline 1 任务「雷池-更新证书（支持控制台和防护应用）」→ access #12 `wafs` = `http://10.0.0.31:9443` | token `f8…b6`（64 位）与库内一致 |
+
+- 续期窗口 `renewDays=18`，所以**下一次真实续期是 2027-01-24 01:04 那次定时**（01-23 起进入窗口）；在此之前每天 01:04 都会是「跳过」。
+- 雷池插件的三个参数就是 `baseUrl` / `apiToken` / `certIds`。`certIds` 传的是雷池侧的 id（这里是 1），HomeWAF 在 `open_upsert_cert` 里对不存在的 id 会按**主域名回落**到 #19，所以 id 对不上不影响续期。
+
+### 清理（pipeline 2/3/4 指向已下线雷池的失效任务）
+
+- `true.bbroot.com` / `speed.bbroot.com` / `download.bbroot.com` 三个流水线的「雷池-更新证书」用的是 access #9 → `https://10.0.0.14:9443`，该雷池已下线（ECONNREFUSED）。
+- 三张证书 2026-12-27/28 到期，18 天窗口 → 2026-12-10 前后续期，届时这条任务必然报错。已通过 `POST /api/pi/pipeline/save` 把这三个 task 的 `disabled` 置为 `true`（版本 2→v5、3→v4、4→v4），`证书申请任务` 与其余部署任务保持不动。
+- 原始 content 备份在 `/tmp/certd-backup-pipeline-{2,3,4}.content.json`；回滚方式：控制台里把该任务重新「启用」。
+- pipeline 1 只做了一次无损保存（payload 就是 `{id, content}`），保存后逐项比对：cron `0 4 1 * * *`、2 阶段 12 任务、证书申请参数（renewDays/domains/DNS provider/email）全部原样。
+
+### 未做
+
+没有强制重新申请证书来做端到端验证：pipeline 1 有 12 个部署目标（NAS、docker 机器、阿里云 ESA、腾讯云 EO、webhook、公网 SSH…），
+为验证 WAF 这一段而提前 76 天续期并连带重推全部目标不划算。WAF 侧写接口已用同一 token 单独验证过（POST `/api/open/cert` → 200）。
+
+## 2026-11-25 PVE 控制台证书更换 + 接入 Certd 自动部署
+
+### 现状（更换前）
+
+`https://10.0.0.2:8006` 直连返回的是 **2026-07-05 就过期的** LE 证书（`/etc/pve/local/pve-ssl.pem`，Apr 6 签发），
+浏览器直接报过期。经 WAF 的 `https://pve.niao.fun` 看不到这个问题——TLS 在 WAF 终结，用的是 WAF 自己的证书，容易长期被忽略。
+
+### 更换
+
+- 从 WAF 证书库 `#19`（`*.niao.fun` / `niao.fun`，Nov-12 签发，2027-02-10 到期）导出 crt+key，校验公私钥模数一致。
+- 写入 `/etc/pve/local/pveproxy-ssl.pem` / `pveproxy-ssl.key`（640 root:www-data），`systemctl restart pveproxy`。
+  - 选 `pveproxy-ssl.*` 而不是覆盖 `pve-ssl.*`：前者是 PVE 文档规定的自定义证书入口，`pvecm updatecerts` 不会覆盖它。
+  - **坑**：`/etc/pve` 是 pmxcfs，`install -m 640` 会在设置权限时报 `Operation not permitted`；用 `cp` 写入（默认就是 640 root:www-data）再 chown/chmod 才行。
+- 验证：`openssl s_client -connect 10.0.0.2:8006` → 签发者 LE `YR1`，有效期 Nov 12 2026 – Feb 10 2027；`pveproxy` active；`https://10.0.0.2:8006/` 200。
+
+### 接入 Certd（以后随续期自动更新）
+
+- 新建 SSH 授权 **#14「pve」**：`root@10.0.0.2:22`，私钥 `~/.ssh/pveService`。用控制台的「测试」验证通过——
+  PVE `auth.log` 18:24:16 有 `Accepted publickey for root from 10.0.0.14`。
+- pipeline 1「niao.fun证书自动化」的「部署证书」阶段新增任务 **「PVE 控制台 (10.0.0.2:8006)」**（`uploadCertToHost`，accessId=14）：
+  先 scp 到 `/tmp/pve-cert.pem` / `/tmp/pve-key.pem`，再由脚本 `cp` 进 `/etc/pve/local/pveproxy-ssl.*`、chown/chmod、`systemctl restart pveproxy`、回显 `is-active`。
+  保存后复核：13 个任务、cron `0 4 1 * * *`、证书申请参数均未变，流水线 version → 61。
+- 下次真实触发：证书 2027-02-10 到期，`renewDays=18` → **2027-01-24 01:04** 那次定时运行会顺带把 PVE 一起换掉。
+
+### 遗留
+
+`/etc/pve/local/pve-ssl.pem` 仍是那张 7 月过期的证书（当前不被 pveproxy 使用）。要彻底干净可以恢复成节点自签（`pvecm updatecerts -f`）或同样换成通配符，等下次维护再做。

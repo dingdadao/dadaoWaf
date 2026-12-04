@@ -474,6 +474,27 @@ mod tests {
     }
 
     #[test]
+    fn force_update_bypasses_delta_but_keeps_hard_guards() {
+        // 强制更新把 max_delta_ratio 设为无穷大：跳过变更幅度这道软护栏，
+        // 但 /0、最小前缀等硬边界仍必须拦住。
+        let mut g = guards();
+        g.max_delta_ratio = f32::INFINITY;
+
+        let previous = vec![net("1.1.1.0/24"), net("2.2.2.0/24")];
+        // 全部替换 → 变更 100%，force 下应被接受（apply_guards 会排序去重）
+        let entries = vec![net("9.9.9.0/24"), net("8.8.8.0/24")];
+        let outcome = apply_guards(entries.clone(), &previous, &g);
+        assert_eq!(
+            outcome,
+            GuardOutcome::Accepted(vec![net("8.8.8.0/24"), net("9.9.9.0/24")])
+        );
+
+        // 但硬边界不被 force 绕过：/0 仍应被最小前缀护栏拦下
+        let poisoned = vec![net("0.0.0.0/0")];
+        assert!(apply_guards(poisoned, &previous, &g).is_rejected());
+    }
+
+    #[test]
     fn first_import_skips_delta_check() {
         let mut g = guards();
         g.max_delta_ratio = 0.01; // 极严格

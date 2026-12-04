@@ -783,6 +783,61 @@ pub const BUILTIN_RULES: &[Rule] = &[
         keywords: &["sqlmap", "nikto", "nmap", "masscan", "acunetix", "nessus"],
         action: Action::Log,
     },
+    // ==================== 反序列化（之前仅 PHP，补 Java/.NET/Python） ====================
+    Rule {
+        id: "deser-java-base64",
+        name: "Java 序列化对象（base64）",
+        category: Category::Deserialization,
+        severity: Severity::Critical,
+        // rO0AB 是 java.io.Serializable 的 base64 流头
+        pattern: r"rO0AB[A-Za-z0-9+/=]",
+        targets: &[Target::Query, Target::Body, Target::Cookie],
+        keywords: &["rO0AB"],
+        action: Action::Block,
+    },
+    Rule {
+        id: "deser-dotnet-viewstate",
+        name: ".NET ViewState 反序列化",
+        category: Category::Deserialization,
+        severity: Severity::High,
+        pattern: r"__VIEWSTATE",
+        targets: &[Target::Query, Target::Body],
+        keywords: &["__viewstate"],
+        action: Action::Block,
+    },
+    // ==================== CRLF 注入 / 响应拆分（之前零规则） ====================
+    Rule {
+        id: "crlf-injection",
+        name: "CRLF 注入 / HTTP 响应拆分",
+        category: Category::Crlf,
+        severity: Severity::High,
+        pattern: r"%0d%0a|%0a%0d|\r\n",
+        targets: &[Target::Query, Target::Body, Target::Path, Target::Cookie],
+        keywords: &["%0d", "%0a"],
+        action: Action::Block,
+    },
+    // ==================== 恶意文件上传（之前零规则） ====================
+    Rule {
+        id: "upload-htaccess",
+        name: "上传 .htaccess / 服务器配置",
+        category: Category::FileUpload,
+        severity: Severity::Critical,
+        pattern: r#"filename\s*=\s*"?\.ht(access|passwd)"#,
+        targets: &[Target::Body],
+        keywords: &[".htaccess", ".htpasswd"],
+        action: Action::Block,
+    },
+    Rule {
+        id: "upload-double-ext",
+        name: "上传双扩展名脚本",
+        category: Category::FileUpload,
+        severity: Severity::High,
+        // shell.php.jpg / x.jsp;.jpg 这类伪装成图片的可执行脚本
+        pattern: r#"filename\s*=\s*"?[^"]*\.(php|jsp|asp|aspx|exe|sh)\.(jpg|jpeg|png|gif|txt|html?)"#,
+        targets: &[Target::Body],
+        keywords: &[".php", ".jsp", ".asp"],
+        action: Action::Block,
+    },
 ];
 
 #[cfg(test)]

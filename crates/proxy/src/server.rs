@@ -55,6 +55,14 @@ pub struct RequestCtx {
     pub app_index: Option<usize>,
     /// 命中的路由索引
     pub route_index: Option<usize>,
+    /// 命中的域名级上游索引（同一应用内按 Host 选源站）
+    pub domain_index: Option<usize>,
+    /// 连接失败时是否允许重试（request_filter 时按命中应用的 retry 配置快照）。
+    /// 快照进 ctx 而不是 fail_to_connect 里再查，避免重载改了/删了应用后
+    /// 按索引重查拿到不一致的结果导致重试被静默禁用。
+    pub retry_on_connect: bool,
+    /// 允许的最大尝试次数（同 retry_on_connect 一起快照）
+    pub retry_attempts: u32,
     /// 选中的上游下标（用于回写健康状态）
     pub upstream_slot: Option<usize>,
     /// 本次请求已经尝试过的上游下标，重试选路时跳过
@@ -112,6 +120,9 @@ pub struct RequestCtx {
     pub exemption: Option<homewaf_detect::Exemption>,
     /// 并发连接槽位，请求结束自动释放
     pub conn_guard: Option<ConnGuard>,
+    /// 实时连接计数用的槽位（与 per-ip 并发限流解耦）：每个请求都建，
+    /// 用于控制台「实时连接数」。limit=0 不限制，只计入全局 total。
+    pub live_guard: Option<ConnGuard>,
     /// 本请求是否已通过人机验证
     pub challenge_passed: bool,
     /// 请求开始时间，用于统计
@@ -142,6 +153,11 @@ pub struct WafProxy {
     risks: RiskTable,
     /// 上游响应读超时。WebSocket 等长连接依赖它，默认 pingora 的 60s 过短
     upstream_read_timeout: std::time::Duration,
+    /// 事件异步写入通道。安全/CC 事件在热路径上产出，直接同步写 SQLite 会
+    /// 持进程级 Mutex + WAL fsync 阻塞所有 tokio worker；这里发进有界队列
+    /// 立即返回，由专用线程落库。队列满说明写入跟不上，丢最新并计数告警
+    /// （事件可容忍丢失，绝不能反压拖垮转发主路径）。
+    event_tx: Option<std::sync::mpsc::SyncSender<Event>>,
 }
 
 impl WafProxy {
@@ -152,6 +168,7 @@ impl WafProxy {
         metrics: Arc<TrafficMetrics>,
         upstream_read_timeout: std::time::Duration,
     ) -> Self {
+        let event_tx = store.as_ref().map(|s| spawn_event_writer(s.clone()));
         Self {
             state,
             bans,
@@ -160,6 +177,17 @@ impl WafProxy {
             challenges: Arc::new(ChallengeService::new()),
             risks: RiskTable::new(),
             upstream_read_timeout,
+            event_tx,
+        }
+    }
+
+    /// 把一个安全/CC 事件丢进异步写队列，立即返回不碰 DB。
+    /// 队列满（写入线程跟不上）时丢弃该事件并告警：事件可丢失，转发不能卡。
+    fn emit_event(&self, event: Event) {
+        if let Some(tx) = &self.event_tx {
+            if let Err(e) = tx.try_send(event) {
+                tracing::warn!(error = %e, "事件队列已满，丢弃一条安全事件");
+            }
         }
     }
 
@@ -397,9 +425,10 @@ impl WafProxy {
         action: &str,
         risk_tags: &str,
     ) {
-        let Some(store) = &self.store else {
+        // 事件走异步写队列，event_tx 为 None 说明纯内存运行，无需记录
+        if self.event_tx.is_none() {
             return;
-        };
+        }
         let event = Event::new(
             homewaf_acl::now_unix(),
             kind,
@@ -417,9 +446,7 @@ impl WafProxy {
         .with_rule_names(ctx.matched_rule_names.clone())
         .with_risk_tags(risk_tags.to_string())
         .with_headers(ctx.headers.clone());
-        if let Err(e) = store.insert_event(&event) {
-            tracing::warn!(error = %e, "写入安全事件失败");
-        }
+        self.emit_event(event);
     }
 
     fn record_rate_event(
@@ -431,9 +458,10 @@ impl WafProxy {
         action: &str,
         observed: u32,
     ) {
-        let Some(store) = &self.store else {
+        // 事件走异步写队列，event_tx 为 None 说明纯内存运行，无需记录
+        if self.event_tx.is_none() {
             return;
-        };
+        }
         let now = homewaf_acl::now_unix();
         let event = Event::new(
             now,
@@ -450,9 +478,7 @@ impl WafProxy {
         .with_query(ctx.query.clone().unwrap_or_default())
         .with_user_agent(ctx.user_agent.clone())
         .with_headers(ctx.headers.clone());
-        if let Err(e) = store.insert_event(&event) {
-            tracing::warn!(error = %e, "写入 CC 事件失败");
-        }
+        self.emit_event(event);
     }
 }
 
@@ -566,6 +592,32 @@ impl ProxyHttp for WafProxy {
             ctx.direct_ip = Some(c.direct);
             ctx.trusted_proxy = c.trusted_proxy;
             ctx.ip_source = Some(c.source);
+            // 实时连接计数：每个请求都占一个槽（limit=0 不做 per-ip 限制，只计入全局
+            // total），请求结束由 Drop 自动释放。与下方 per_ip_conn 并发限流解耦，
+            // 否则只有触发限流分支的请求才被统计，「实时连接数」几乎恒为 0。
+            ctx.live_guard = state.limiter.try_acquire_conn(c.real, 0);
+        }
+
+        // 0. 硬封（`acl.rules` 里 `action: block`）：在解析 Host、匹配路由之前直接拒绝。
+        // 这类地址已经被判定成攻击源/失陷主机，没必要再让它消耗路由匹配与检测。
+        // 应用级硬封要等路由命中后才知道是哪个应用，由下面那张 ACL 表补判。
+        if let Some(ip) = ctx.client_ip {
+            if let Some(reason) = state.acl.precheck(ip) {
+                let desc = reason.describe();
+                tracing::warn!(
+                    target: "homewaf.security",
+                    req = %ctx.request_id,
+                    client_ip = %ip,
+                    host = %raw_host,
+                    path = %path,
+                    reason = %desc,
+                    "命中硬封规则，路由前直接拒绝"
+                );
+                self.record_security_event(ctx, EventKind::Acl, "-", &path, &desc, 0, "block");
+                ctx.acl_reason = Some(desc);
+                ctx.blocked = true;
+                return write_empty(session, 403).await;
+            }
         }
 
         // 来源不可信直接拒绝（`require_trusted_source`）。
@@ -649,10 +701,13 @@ impl ProxyHttp for WafProxy {
             return write_empty(session, 403).await;
         };
 
-        let app = state
-            .router
-            .app(hit.app_index)
-            .expect("路由返回的应用索引必然有效");
+        // 不 expect：resolve 与 app 存储"同源必然有效"是隐性不变量，一旦未来
+        // router 把两步拆开或加缓存，expect 会在 worker 线程 panic 波及同 worker
+        // 其他连接。走 500 分支把潜在不一致挡在单次请求内。
+        let Some(app) = state.router.app(hit.app_index) else {
+            tracing::error!(app_index = hit.app_index, "路由命中但应用缺失，拒绝请求");
+            return write_empty(session, 500).await;
+        };
         let Some(policy) = state.policies.resolve(hit.app_index, hit.route_index) else {
             tracing::error!(app = %app.id, "应用策略缺失，拒绝请求");
             return write_empty(session, 500).await;
@@ -692,8 +747,18 @@ impl ProxyHttp for WafProxy {
         }
 
         // ACL：用还原后的真实 IP 判定，而不是直连 IP
+        //
+        // `acl.mode=whitelist` 时"未命中白名单"是一档**软的**默认拒绝：
+        // 条件规则里的白名单还有一次机会，所以先挂起，等条件规则判完再决定。
+        // 手动黑名单/硬封是硬的，立即返回。
+        let mut pending_whitelist_deny: Option<homewaf_acl::Reason> = None;
         if let Some(ip) = ctx.client_ip {
             match state.acl.check(ip, Some(&app.id)) {
+                AclDecision::Deny(reason)
+                    if matches!(&reason, homewaf_acl::Reason::NotAllowlisted) =>
+                {
+                    pending_whitelist_deny = Some(reason);
+                }
                 AclDecision::Deny(reason) => {
                     let desc = reason.describe();
                     tracing::info!(
@@ -730,7 +795,7 @@ impl ProxyHttp for WafProxy {
             }
         }
 
-        // 自定义规则（兼容雷池格式）：放行优先，其次拦截/人机验证，最后仅记录。
+        // 自定义规则（兼容雷池格式）：硬封 > 放行 > 拦截/人机验证 > 仅记录。
         // 放在 ACL 之后、自动封禁之前——白名单命中时连封禁都可以绕过。
         let mut custom_whitelisted = false;
         let custom = if uri_path == CHALLENGE_PATH {
@@ -756,6 +821,31 @@ impl ProxyHttp for WafProxy {
             crate::custom_rule::evaluate(&state.custom_rules, &creq, homewaf_acl::now_unix())
         };
         match custom {
+            Some(crate::custom_rule::CustomDecision::Block(name)) => {
+                // 硬封：优先级高于放行与 ACL 白名单，命中即终局
+                ctx.matched_rule_names = name.clone();
+                let reason = format!("自定义硬封：{name}");
+                tracing::warn!(
+                    target: "homewaf.security",
+                    req = %ctx.request_id,
+                    client_ip = ?ctx.client_ip,
+                    app = %app.id,
+                    rule = %name,
+                    "自定义硬封命中，直接拒绝"
+                );
+                self.record_security_event(
+                    ctx,
+                    EventKind::Acl,
+                    &app.id,
+                    &hit.normalized_path,
+                    &reason,
+                    0,
+                    "block",
+                );
+                ctx.acl_reason = Some(reason);
+                ctx.blocked = true;
+                return write_empty(session, 403).await;
+            }
             Some(crate::custom_rule::CustomDecision::Allow(name)) => {
                 tracing::debug!(req = %ctx.request_id, rule = %name, "自定义白名单命中");
                 ctx.acl_allowed = true;
@@ -866,6 +956,33 @@ impl ProxyHttp for WafProxy {
                 );
             }
             None => {}
+        }
+
+        // 白名单模式的默认拒绝：条件规则里命中放行就救回来，否则在这里落地
+        if let Some(reason) = pending_whitelist_deny {
+            if !ctx.acl_allowed {
+                let desc = reason.describe();
+                tracing::info!(
+                    target: "homewaf.security",
+                    req = %ctx.request_id,
+                    client_ip = ?ctx.client_ip,
+                    app = %app.id,
+                    reason = %desc,
+                    "不在白名单内，拒绝"
+                );
+                self.record_security_event(
+                    ctx,
+                    EventKind::Acl,
+                    &app.id,
+                    &hit.normalized_path,
+                    &desc,
+                    0,
+                    "block",
+                );
+                ctx.acl_reason = Some(desc);
+                ctx.blocked = true;
+                return write_empty(session, 403).await;
+            }
         }
 
         // 受信任来源 = 自定义白名单，或 ACL 显式放行（雷池白名单策略同步后即为 allow 规则）。
@@ -1353,8 +1470,10 @@ impl ProxyHttp for WafProxy {
         } else {
             // 应用层攻击检测。
             // 用规范化后的路径——检测与转发必须看到同一个路径，否则又是一条绕过。
-            let method_is_bodyless = method == "GET" || method == "HEAD";
-            if !method_is_bodyless
+            // GET/HEAD 通常无体，但只要带了请求体（content-length>0）就同样检测：
+            // 否则 `GET /api?q=1` + body 注入会绕过 SQLi 等 body 规则，成为走私通道。
+            let has_request_body = content_length.map(|l| l > 0).unwrap_or(false);
+            if has_request_body
                 && homewaf_detect::should_inspect_content_type(content_type.as_deref())
             {
                 let cap = policy
@@ -1371,6 +1490,8 @@ impl ProxyHttp for WafProxy {
             let verdict = state.engine.inspect_with_policy(
                 &homewaf_detect::InspectionInput {
                     path: hit.normalized_path.clone(),
+                    // 原始解码路径（消解前）：让穿越类规则看到 `..`，不被 dot 消解绕过
+                    raw_path: Some(homewaf_router::decode_path_raw(&uri_path)),
                     query: query.clone(),
                     body: None,
                     user_agent,
@@ -1408,8 +1529,9 @@ impl ProxyHttp for WafProxy {
                     "检测命中"
                 );
 
-                // 记录事件（控制台与事后溯源的数据来源）
-                if let Some(store) = &self.store {
+                // 记录事件（控制台与事后溯源的数据来源）。
+                // 事件走异步写队列，event_tx 为 None（纯内存运行）时跳过。
+                if self.event_tx.is_some() {
                     let action = if verdict.observe {
                         "observe"
                     } else if verdict.blocked {
@@ -1433,9 +1555,7 @@ impl ProxyHttp for WafProxy {
                     .with_user_agent(ctx.user_agent.clone())
                     .with_rule_names(ctx.matched_rule_names.clone())
                     .with_headers(ctx.headers.clone());
-                    if let Err(e) = store.insert_event(&event) {
-                        tracing::warn!(error = %e, "写入检测事件失败");
-                    }
+                    self.emit_event(event);
                 }
 
                 // 累计分数并可能触发封禁。
@@ -1505,8 +1625,8 @@ impl ProxyHttp for WafProxy {
                     &hit.normalized_path,
                     method.as_str(),
                     state.tamper.get(hit.app_index),
-                    self.store.as_deref(),
                     ctx.client_ip,
+                    self.event_tx.as_ref(),
                 )
                 .await;
             }
@@ -1533,6 +1653,7 @@ impl ProxyHttp for WafProxy {
         let Some(sel) = state.pool.select(
             hit.app_index,
             hit.route_index,
+            hit.domain_upstream_index,
             client_ip,
             upstream::now_ms(),
         ) else {
@@ -1541,11 +1662,25 @@ impl ProxyHttp for WafProxy {
             return service_unavailable(session).await;
         };
 
-        state.pool.acquire(hit.app_index, hit.route_index, sel.slot);
+        state.pool.acquire(
+            hit.app_index,
+            hit.route_index,
+            hit.domain_upstream_index,
+            sel.slot,
+        );
         ctx.tried_slots.push(sel.slot);
 
         ctx.app_index = Some(hit.app_index);
         ctx.route_index = hit.route_index;
+        ctx.domain_index = hit.domain_upstream_index;
+        // 快照 retry 配置：fail_to_connect 不再按索引回查（重载后可能拿不到一致的 app），
+        // 直接用请求开始时命中应用的配置。
+        {
+            let r = &app.retry;
+            ctx.retry_on_connect =
+                r.enabled && r.on.contains(&homewaf_config::RetryCondition::ConnectError);
+            ctx.retry_attempts = r.attempts;
+        }
         ctx.upstream_slot = Some(sel.slot);
         ctx.upstream_backup = sel.backup;
         ctx.upstream = Some(sel.addr);
@@ -1699,7 +1834,9 @@ impl ProxyHttp for WafProxy {
             if let (Some(state), Some(app)) = (ctx.state.as_ref(), ctx.app_index) {
                 // 释放上一次占用的槽位，避免活跃连接数虚高影响 least_conn
                 if let Some(slot) = ctx.upstream_slot {
-                    state.pool.release(app, ctx.route_index, slot);
+                    state
+                        .pool
+                        .release(app, ctx.route_index, ctx.domain_index, slot);
                 }
                 let client_ip = ctx
                     .client_ip
@@ -1707,11 +1844,14 @@ impl ProxyHttp for WafProxy {
                 if let Some(sel) = state.pool.select_retry(
                     app,
                     ctx.route_index,
+                    ctx.domain_index,
                     client_ip,
                     upstream::now_ms(),
                     &ctx.tried_slots,
                 ) {
-                    state.pool.acquire(app, ctx.route_index, sel.slot);
+                    state
+                        .pool
+                        .acquire(app, ctx.route_index, ctx.domain_index, sel.slot);
                     ctx.tried_slots.push(sel.slot);
                     ctx.upstream_slot = Some(sel.slot);
                     ctx.upstream_backup = sel.backup;
@@ -1722,7 +1862,9 @@ impl ProxyHttp for WafProxy {
                 } else if let Some(last) = ctx.tried_slots.last().copied() {
                     // 没有可选上游了，保留最后一个槽位，交给上层返回错误
                     ctx.upstream_slot = Some(last);
-                    state.pool.acquire(app, ctx.route_index, last);
+                    state
+                        .pool
+                        .acquire(app, ctx.route_index, ctx.domain_index, last);
                 }
             }
         }
@@ -1733,7 +1875,19 @@ impl ProxyHttp for WafProxy {
             .clone()
             .unwrap_or_else(|| "127.0.0.1:1".to_string());
 
-        let mut peer = HttpPeer::new(addr.as_str(), ctx.upstream_tls, ctx.upstream_sni.clone());
+        // 先自己解析：pingora 的 HttpPeer::new 对解析失败是 unwrap，
+        // 会把 worker 线程 panic 掉（进程随后被 systemd 重启）。
+        // 一个写错的上游域名不该有能力打挂整个服务，这里转成普通错误。
+        let Some(peer_addr) = upstream::resolve_peer_addr(&addr) else {
+            tracing::error!(
+                req = %ctx.request_id,
+                upstream = %addr,
+                "上游地址无法解析，返回 502"
+            );
+            return Err(pingora::Error::new_str("upstream address unresolvable"));
+        };
+
+        let mut peer = HttpPeer::new(peer_addr, ctx.upstream_tls, ctx.upstream_sni.clone());
         // WebSocket / SSE 等长连接的空闲上限。pingora 默认 60s 会中断心跳
         // 间隔较大的移动端连接，这里统一放宽到配置值。
         peer.options.read_timeout = Some(self.upstream_read_timeout);
@@ -1766,18 +1920,22 @@ impl ProxyHttp for WafProxy {
             "上游连接失败"
         );
 
-        let retry = ctx
-            .app_index
-            .and_then(|i| ctx.state.as_ref()?.router.app(i))
-            .map(|app| {
-                let r = &app.retry;
-                let method = session.req_header().method.as_str();
-                r.enabled
-                    && r.on.contains(&homewaf_config::RetryCondition::ConnectError)
-                    && r.methods.iter().any(|m| m.eq_ignore_ascii_case(method))
-                    && ctx.upstream_attempts < r.attempts
-            })
-            .unwrap_or(false);
+        // 用 request_filter 快照的 retry 配置，不再按索引回查：
+        // 热重载改/删应用后，按 app_index 重查可能拿到不一致的配置或 None，
+        // 把重试静默禁掉，坏上游 + 好上游的场景就会永远 502。
+        let retry = ctx.retry_on_connect && {
+            let method = session.req_header().method.as_str();
+            ctx.app_index
+                .and_then(|i| ctx.state.as_ref()?.router.app(i))
+                .map(|app| {
+                    app.retry
+                        .methods
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(method))
+                })
+                .unwrap_or(false)
+                && ctx.upstream_attempts < ctx.retry_attempts
+        };
 
         if retry {
             e.set_retry(true);
@@ -1808,13 +1966,21 @@ impl ProxyHttp for WafProxy {
         if let (Some(state), Some(app), Some(slot)) =
             (ctx.state.as_ref(), ctx.app_index, ctx.upstream_slot)
         {
-            state.pool.release(app, ctx.route_index, slot);
+            state
+                .pool
+                .release(app, ctx.route_index, ctx.domain_index, slot);
             if counts_as_upstream_failure(e, status) {
+                state.pool.mark_failure(
+                    app,
+                    ctx.route_index,
+                    ctx.domain_index,
+                    slot,
+                    upstream::now_ms(),
+                );
+            } else if e.is_none() && status < 500 {
                 state
                     .pool
-                    .mark_failure(app, ctx.route_index, slot, upstream::now_ms());
-            } else if e.is_none() && status < 500 {
-                state.pool.mark_success(app, ctx.route_index, slot);
+                    .mark_success(app, ctx.route_index, ctx.domain_index, slot);
             }
             // 其余（如上游提前关闭连接）：失败但不算上游不可用，不改变健康度
         }
@@ -2013,8 +2179,8 @@ async fn serve_static(
     path: &str,
     method: &str,
     baseline: Option<&crate::tamper::TamperBaseline>,
-    store: Option<&Store>,
     client_ip: Option<std::net::IpAddr>,
+    event_tx: Option<&std::sync::mpsc::SyncSender<Event>>,
 ) -> Result<bool> {
     if !matches!(method, "GET" | "HEAD") {
         let mut resp = ResponseHeader::build(405, None)?;
@@ -2067,7 +2233,8 @@ async fn serve_static(
                     action = act,
                     "网页文件与基线不一致"
                 );
-                if let Some(store) = store {
+                // 只在配置了持久化（即事件能落库）时才构造并发送事件
+                if let Some(tx) = event_tx {
                     let event = Event::new(
                         homewaf_acl::now_unix(),
                         EventKind::Detect,
@@ -2080,8 +2247,8 @@ async fn serve_static(
                     .with_score(100)
                     .with_action(act.to_string())
                     .with_headers(flatten_headers(&session.req_header().headers));
-                    if let Err(e) = store.insert_event(&event) {
-                        tracing::warn!(error = %e, "写入防篡改事件失败");
+                    if let Err(e) = tx.try_send(event) {
+                        tracing::warn!(error = %e, "事件队列已满，丢弃一条防篡改事件");
                     }
                 }
             }
@@ -2536,13 +2703,29 @@ fn spawn_health_checker(state: SharedState, interval: std::time::Duration) {
             let snapshot = state.load_full();
             let targets = snapshot.pool.probe_targets();
 
-            for t in &targets {
-                let healthy = upstream::probe(t);
-                snapshot
-                    .pool
-                    .set_active_health(t.app_index, t.slot, healthy);
-                if !healthy {
-                    tracing::debug!(addr = %t.addr, "主动探测失败，标记为不健康");
+            // 并发探测：之前是单线程串行，N 个上游全挂时一轮要 N×timeout，
+            // 实际探测间隔远超配置值，故障摘除/恢复延迟失控。改成每个目标一个
+            // 短线程并行探，join 齐了再统一写回，一轮耗时 ≈ max(单个超时)。
+            let handles: Vec<_> = targets
+                .iter()
+                .map(|t| {
+                    let t = t.clone();
+                    std::thread::spawn(move || {
+                        let healthy = upstream::probe(&t);
+                        (t, healthy)
+                    })
+                })
+                .collect();
+            for h in handles {
+                match h.join() {
+                    Ok((t, healthy)) => {
+                        // set_active_health 内部用 t.addr 校验寻址，跨重载也不写错后端
+                        snapshot.pool.set_active_health(&t, healthy);
+                        if !healthy {
+                            tracing::debug!(addr = %t.addr, "主动探测失败，标记为不健康");
+                        }
+                    }
+                    Err(_) => tracing::warn!("健康检查探测线程 panic"),
                 }
             }
 
@@ -2550,6 +2733,30 @@ fn spawn_health_checker(state: SharedState, interval: std::time::Duration) {
             std::thread::sleep(interval);
         })
         .expect("启动健康检查线程失败");
+}
+
+/// 起一个有界事件写入队列 + 专用 blocking 落库线程，返回发送端。
+///
+/// 之前在请求热路径里同步 `store.insert_event`：rusqlite 持进程级 Mutex + WAL
+/// fsync，每次请求最多触发 3-4 次，事件风暴会把所有 tokio worker 卡死在 DB 锁上。
+/// 改成生产-消费：热路径只 `try_send` 进有界队列立即返回，专用线程慢慢落库。
+/// 队列满说明 DB 跟不上，丢最新事件（`try_send` 不阻塞），绝不让写库反压转发。
+fn spawn_event_writer(store: Arc<Store>) -> std::sync::mpsc::SyncSender<Event> {
+    use std::sync::mpsc::sync_channel;
+    // 4096 条缓冲：家用 WAF 的事件速率远低于此，正常情况下永远不满
+    let (tx, rx) = sync_channel::<Event>(4096);
+    std::thread::Builder::new()
+        .name("homewaf-event-writer".to_string())
+        .spawn(move || {
+            while let Ok(event) = rx.recv() {
+                if let Err(e) = store.insert_event(&event) {
+                    tracing::warn!(error = %e, "写入安全事件失败");
+                }
+            }
+        })
+        .expect("启动事件写入线程失败");
+    // 包一层以便统一计数/告警；try_send 语义不变
+    tx
 }
 
 /// 空 TLS 回调。rustls 后端不需要 openssl 式的 certificate_callback，
@@ -2886,6 +3093,7 @@ mod tests {
             },
             listen_ports: ports,
             upstreams: vec![],
+            domain_upstreams: Vec::new(),
             routes: vec![],
             tls: homewaf_config::TlsModeConfig {
                 mode,

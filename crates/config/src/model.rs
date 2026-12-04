@@ -57,9 +57,10 @@ pub struct CustomRule {
     pub name: String,
     #[serde(rename = "is_enabled", alias = "enabled")]
     pub enabled: bool,
-    /// 处置动作：0 = 放行（白名单），1 = 拦截（黑名单），2 = 人机验证，3 = 仅记录
+    /// 处置动作：0 = 放行（白名单），1 = 拦截（黑名单），2 = 人机验证，
+    /// 3 = 仅记录，4 = 硬封（优先级高于放行）
     ///
-    /// 沿用雷池的数字编码（0/1），2/3 是 HomeWAF 的扩展。
+    /// 沿用雷池的数字编码（0/1），2/3/4 是 HomeWAF 的扩展。
     pub action: u8,
     /// 条件组之间的组合方式：任意（默认，组间 OR）/ 全部（组间 AND）
     ///
@@ -145,6 +146,8 @@ pub enum RuleActionKind {
     Allow,
     /// 直接拦截
     Deny,
+    /// 硬封：优先级高于放行，命中即拒绝（连白名单也推翻不了）
+    Block,
     /// 人机验证
     Challenge,
     /// 只记录，不改变处置
@@ -175,11 +178,16 @@ impl CustomRule {
         self.action == 0
     }
 
+    /// 动作编码：0 放行 / 1 拦截 / 2 人机验证 / 3 仅记录 / 4 硬封。
+    ///
+    /// 4 是对雷池编码的扩展：雷池的 0-3 里没有「比白名单还优先」的档位，
+    /// 而真出事时需要的正是这一档。
     pub fn action_kind(&self) -> RuleActionKind {
         match self.action {
             0 => RuleActionKind::Allow,
             2 => RuleActionKind::Challenge,
             3 => RuleActionKind::Log,
+            4 => RuleActionKind::Block,
             _ => RuleActionKind::Deny,
         }
     }
@@ -442,7 +450,10 @@ impl Default for AdminConfig {
 pub struct TlsConfig {
     pub min_version: TlsVersion,
     pub alpn: Vec<String>,
-    /// 证书链文件（PEM）。M0 阶段为全局单证书，多证书 SNI 在 T2 实现
+    /// 全局兜底证书链文件（PEM）。
+    ///
+    /// 运行时按 SNI 从证书库选证书（见 `proxy::tls::CertMap`），
+    /// 证书库没有 default 证书时才用这里的 cert/key，多域名共端口不需要多份文件配置。
     pub cert: Option<String>,
     /// 私钥文件（PEM）
     pub key: Option<String>,
@@ -957,23 +968,65 @@ pub enum FailPolicy {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AclConfig {
+    /// 默认策略。`blacklist` 只拦黑名单（默认放行），
+    /// `whitelist` 只放行白名单与内网，其余一律拒绝——不想维护黑名单时用它。
+    pub mode: AclMode,
     pub private_network: PrivateNetworkConfig,
     /// IPv6 前缀匹配长度，应对隐私扩展导致的地址漂移
     pub ipv6_prefix_match: u8,
     pub auto_ban: AutoBanConfig,
     /// 静态规则。运行时还会从数据库加载自动封禁与订阅规则
     pub rules: Vec<AclRuleConfig>,
+    /// 外部名单文件（一行一个 CIDR，支持 # / ; 注释）。
+    /// 适合把几万条的封禁表放在独立文件里，由脚本或订阅直接覆盖，不必改 YAML。
+    pub rule_files: Vec<AclRuleFileConfig>,
 }
 
 impl Default for AclConfig {
     fn default() -> Self {
         Self {
+            mode: AclMode::Blacklist,
             private_network: PrivateNetworkConfig::default(),
             ipv6_prefix_match: 64,
             auto_ban: AutoBanConfig::default(),
             rules: Vec::new(),
+            rule_files: Vec::new(),
         }
     }
+}
+
+/// ACL 默认策略。
+///
+/// 判定顺序本身是固定的（硬封 → 白名单 → 黑名单 → 内网 → 订阅），
+/// 这个开关只决定「全部规则都没命中」时怎么办：
+/// - `blacklist`：放行，走正常检测与路由（传统模式）
+/// - `whitelist`：拒绝，只有白名单与内网能进来（零黑名单运维）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AclMode {
+    #[default]
+    Blacklist,
+    Whitelist,
+}
+
+/// 一个外部名单文件。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclRuleFileConfig {
+    /// 相对路径按配置文件所在目录解析；数据库模式按进程工作目录解析
+    pub path: String,
+    #[serde(default)]
+    pub action: AclRuleAction,
+    /// 生效应用 id；省略表示全局
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// 名单格式。默认自动识别（纯文本 / JSON / 雷池分享格式）
+    #[serde(default)]
+    pub format: FeedFormat,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// 一条静态 ACL 规则。
@@ -999,9 +1052,13 @@ pub struct AclRuleConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AclRuleAction {
+    /// 白名单：跳过检测与自动封禁，直接转发
     Allow,
+    /// 黑名单：返回 403，白名单可以推翻
     #[default]
     Deny,
+    /// 硬封：最先判定、直接断连，白名单也救不了。用于失陷主机、攻击源
+    Block,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1453,6 +1510,16 @@ pub struct Application {
     pub listen_ports: Vec<u16>,
     #[serde(default)]
     pub upstreams: Vec<Upstream>,
+    /// 域名级上游：同一应用内，不同域名各自回源到不同后端。
+    ///
+    /// 用于「一个端口承载多个 API 域名，各自指向不同源站」的场景：
+    /// `apiproxy.niao.fun` 与 `apiproxy2.niao.fun` 都从 65352 进来，
+    /// 前者去 `10.0.0.14:7863`、后者去 `10.0.0.14:7862`。
+    /// 端口只负责收连接，域名分流在应用层按 `Host`（HTTP/2 为 `:authority`）完成。
+    ///
+    /// 优先级：路由专属上游 > 域名专属上游 > 应用默认上游。
+    #[serde(default)]
+    pub domain_upstreams: Vec<DomainUpstream>,
     #[serde(default)]
     pub routes: Vec<Route>,
     #[serde(default)]
@@ -1621,6 +1688,30 @@ pub struct Domains {
     pub primary: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+}
+
+/// 一个域名（可含多个域名）指向的上游组。
+///
+/// 只覆盖**回源目标**，不改变应用的路由、策略、限流、日志：
+/// 这些仍然按 `application_id` 聚合，所以同一应用里的多个域名
+/// 共用一套防护配置，只是源站不同。
+///
+/// ```yaml
+/// domain_upstreams:
+///   - domains: ["apiproxy.niao.fun"]
+///     upstreams: [{ addr: "http://10.0.0.14:7863" }]
+///   - domains: ["apiproxy2.niao.fun"]
+///     upstreams: [{ addr: "http://10.0.0.14:7862" }]
+///   # 兜底：应用默认 upstreams 接住其余域名
+/// ```
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DomainUpstream {
+    /// 归属域名。支持精确域名、`*.` 前缀一级通配、`~` 开头正则（需 --allow-regex）。
+    /// 主域名与别名都可以写在这里。
+    pub domains: Vec<String>,
+    /// 命中这些域名时使用的上游组；为空表示显式回落到应用默认上游
+    pub upstreams: Vec<Upstream>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

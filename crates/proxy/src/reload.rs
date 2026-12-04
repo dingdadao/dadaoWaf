@@ -90,9 +90,10 @@ pub struct RuntimeState {
     pub ipv6_prefix: u8,
     /// 服务器配置（监听地址等）。变更需要重启，不参与热重载
     pub server: homewaf_config::ServerConfig,
-    /// 仅用于日志展示；TLS 监听器在启动时绑定，证书变更需要重启
+    /// 仅用于日志展示与文件模式兜底证书；TLS 监听器在启动时绑定，SNI 证书热重载生效
     pub tls: TlsConfig,
-    /// 多证书 SNI 索引。热重载时重建，握手阶段按 SNI 实时读取
+    /// 多证书 SNI 索引。热重载时重建，握手阶段按 SNI 实时读取。
+    /// 文件模式下只有全局兜底证书；DB 模式下由证书库填充每域名证书。
     pub tls_certs: crate::tls::CertMap,
     /// 订阅加载失败的组，用于状态展示
     pub feed_failures: Vec<(String, String)>,
@@ -108,15 +109,20 @@ pub struct RuntimeState {
 
 impl RuntimeState {
     /// 从配置构建。
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         config: Config,
         allow_regex: bool,
         feed_state: &dyn FeedState,
         rule_cache: &dyn crate::rulefeed::RuleFeedCache,
         force_rule_feeds: bool,
+        force_feed_name: Option<&str>,
+        // `acl.rule_files` 相对路径的基准目录：配置文件模式传配置所在目录，
+        // 数据库模式没有配置文件，传 `None` 走进程工作目录。
+        config_dir: Option<&Path>,
     ) -> Result<Self, String> {
         let (feed_rules, feed_failures) =
-            homewaf_acl::load_enabled_groups(&config.ip_groups, feed_state);
+            homewaf_acl::load_enabled_groups(&config.ip_groups, feed_state, force_feed_name);
         // 订阅条目同时留一份按组索引的快照，供自定义规则的 `ip_group` 条件使用。
         // 规则 id 形如 `feed:{组名}:{序号}:{作用域}`，这里从 id 反解组名。
         let ip_groups = group_snapshot(&feed_rules);
@@ -128,7 +134,25 @@ impl RuntimeState {
         real_ip.expand_secret();
         merge_trusted_groups(&mut real_ip, &config.ip_groups, &ip_groups);
 
+        // 安全风险告警：开启了真实 IP 还原，但完全依赖「私网即可信」而没有显式
+        // 可信网段 / 密钥头时，同一局域网内的客户端可伪造 XFF 绕过限流与封禁。
+        // 不阻断（家用内网信任是有意设计），但必须让用户在日志里看到风险提示。
+        if real_ip.enabled
+            && real_ip.trust_private_source
+            && !real_ip.trust_any_source
+            && real_ip.trusted_proxies.is_empty()
+            && real_ip.secret_header.is_none()
+        {
+            tracing::warn!(
+                "真实 IP 还原已开启但仅依赖「私网即可信」：内网客户端可伪造 X-Forwarded-For \
+                 绕过限流/封禁。建议在「设置 → 真实 IP」配置 trusted_proxies 或 secret_header。"
+            );
+        }
+
         let mut rules = homewaf_acl::rules_from_config(&config.acl);
+        // 外部名单读不到就让整次重载失败：静默跳过等于悄悄收回封禁
+        let base = config_dir.unwrap_or_else(|| Path::new("."));
+        rules.extend(homewaf_acl::load_rule_files(&config.acl.rule_files, base)?);
         rules.extend(feed_rules);
         let acl = Acl::build(&config.acl, &rules, homewaf_acl::now_unix());
 
@@ -371,6 +395,17 @@ pub fn load_state_from_db_with(
     allow_regex: bool,
     force_rule_feeds: bool,
 ) -> Result<RuntimeState, String> {
+    load_state_from_db_force_feed(store, allow_regex, force_rule_feeds, None)
+}
+
+/// 同上，额外支持「强制更新某个 IP 组订阅」：无视检查间隔立即联网，
+/// 并跳过该组的变更幅度软护栏（保留 /0、最小前缀、条目数等硬边界）。
+pub fn load_state_from_db_force_feed(
+    store: &Store,
+    allow_regex: bool,
+    force_rule_feeds: bool,
+    force_feed_name: Option<&str>,
+) -> Result<RuntimeState, String> {
     // 应用
     let applications = store
         .list_applications::<homewaf_config::Application>()
@@ -423,6 +458,7 @@ pub fn load_state_from_db_with(
         let action = match r.action.as_str() {
             "allow" => homewaf_config::AclRuleAction::Allow,
             "deny" => homewaf_config::AclRuleAction::Deny,
+            "block" => homewaf_config::AclRuleAction::Block,
             other => return Err(format!("规则 {} 的动作 `{other}` 非法", r.id)),
         };
         rules.push(homewaf_config::AclRuleConfig {
@@ -469,6 +505,8 @@ pub fn load_state_from_db_with(
         &feed_state,
         &rule_cache,
         force_rule_feeds,
+        force_feed_name,
+        None,
     )?;
 
     // 白名单不在 Config 里，直接从库里读
@@ -539,6 +577,8 @@ pub fn load_state(
         feed_state,
         &crate::rulefeed::NoRuleFeedCache,
         true,
+        None,
+        path.parent(),
     )
 }
 
@@ -611,10 +651,15 @@ pub fn spawn_watcher(
                 };
 
                 match load_state(&path, allow_regex, feed_state) {
-                    Ok(new_state) => {
+                    Ok(mut new_state) => {
                         let rules = new_state.rule_count();
                         let upstreams = new_state.upstream_count();
                         let apps = new_state.router.len();
+
+                        // CC 限流窗口与并发连接计数是运行时状态，改配置不该清零：
+                        // 清零会让进行中的 CC 攻击瞬间脱缰、旧 ConnGuard 的 Drop
+                        // 释放到已丢弃的表上。这里沿用旧 limiter，与 DB 模式一致。
+                        new_state.limiter = state.load().limiter.clone();
 
                         // 先同步封禁参数，再替换状态
                         bans.update_settings(&new_state.auto_ban, new_state.ipv6_prefix);
@@ -687,6 +732,66 @@ applications:
         let state = load_state(&path, false, &homewaf_acl::NoFeedState).expect("合法配置应通过");
         assert_eq!(state.router.len(), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_state_reads_rule_files_relative_to_config_dir() {
+        let dir = std::env::temp_dir().join(format!("homewaf-rulefiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("block.txt"),
+            "# 攻击源\n203.0.113.0/24\n198.51.100.7 ; 裸 IP\n",
+        )
+        .unwrap();
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+acl:
+  rule_files:
+    - path: block.txt
+      action: block
+applications:
+  - id: ok
+    name: ok
+    domains: { primary: "ok.home.lan" }
+    upstreams: [{ addr: 192.168.1.5, port: 80 }]
+"#,
+        )
+        .unwrap();
+
+        let state = load_state(&path, false, &homewaf_acl::NoFeedState).expect("名单应能加载");
+        assert_eq!(state.acl.rule_count(), 2);
+        // 名单里的硬封要能在路由前判定
+        assert!(state.acl.precheck("203.0.113.9".parse().unwrap()).is_some());
+        assert!(state.acl.precheck("203.0.114.9".parse().unwrap()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_state_fails_when_rule_file_missing() {
+        let dir = std::env::temp_dir().join(format!("homewaf-norulefile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        std::fs::write(
+            &path,
+            r#"
+acl:
+  rule_files:
+    - path: not-there.txt
+      action: deny
+applications:
+  - id: ok
+    name: ok
+    domains: { primary: "ok.home.lan" }
+    upstreams: [{ addr: 192.168.1.5, port: 80 }]
+"#,
+        )
+        .unwrap();
+
+        // 名单缺失必须让重载失败，保留旧状态；静默跳过等于悄悄收回封禁
+        assert!(load_state(&path, false, &homewaf_acl::NoFeedState).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

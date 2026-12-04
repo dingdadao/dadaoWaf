@@ -27,8 +27,10 @@ struct Upstream {
 
 impl Upstream {
     fn start(body: &'static str) -> Self {
-        let port = free_port();
-        let listener = TcpListener::bind(("127.0.0.1", port)).expect("上游绑定失败");
+        // 直接绑定 0 端口并从 listener 读回实际端口：先 free_port() 再 bind 存在
+        // 竞争窗口（并行用例可能拿到同一个端口），会让整轮测试随机失败。
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("上游绑定失败");
+        let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -177,6 +179,111 @@ fn write_config(name: &str, content: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// 多子域共用一个监听端口：精确域名 / 别名 / 长通配 / 兜底通配各自回源。
+/// 配置里所有应用都不写 `listen_ports`，等价于「接受任意端口」的 vhost 共享。
+fn vhost_config(up_exact: u16, up_alias: u16, up_long: u16, up_wild: u16) -> String {
+    format!(
+        r#"
+server:
+  listen: ["127.0.0.1:0"]
+  admin:
+    listen: "127.0.0.1:0"
+
+applications:
+  - id: exact
+    name: "精确域名"
+    domains: {{ primary: "nas.home.lan" }}
+    upstreams: [{{ addr: 127.0.0.1, port: {up_exact} }}]
+  - id: alias
+    name: "别名域名"
+    domains:
+      primary: "photos.home.lan"
+      aliases: ["photo.home.lan"]
+    upstreams: [{{ addr: 127.0.0.1, port: {up_alias} }}]
+  - id: longwild
+    name: "长通配"
+    domains:
+      primary: "dev.home.lan"
+      aliases: ["*.dev.home.lan"]
+    upstreams: [{{ addr: 127.0.0.1, port: {up_long} }}]
+  - id: wild
+    name: "兜底通配"
+    domains:
+      primary: "home.lan"
+      aliases: ["*.home.lan"]
+    upstreams: [{{ addr: 127.0.0.1, port: {up_wild} }}]
+"#
+    )
+}
+
+/// 用户场景：一个端口承载多个 API 域名，各自回源到不同源站。
+///
+/// `apiproxy.niao.fun` 与 `apiproxy2.niao.fun` 都从同一个监听端口进来，
+/// 前者去 7863、后者去 7862。两个域名同属一个应用（共享策略/限流/日志），
+/// 只有回源目标不同——这就是 domain_upstreams 的用途。
+fn domain_upstream_config(port_a: u16, port_b: u16, default_port: u16) -> String {
+    format!(
+        r#"
+server:
+  listen: ["127.0.0.1:0"]
+  admin:
+    listen: "127.0.0.1:0"
+
+applications:
+  - id: apiproxy
+    name: "API 代理"
+    domains:
+      primary: "apiproxy.niao.fun"
+      aliases: ["apiproxy2.niao.fun", "apiproxy3.niao.fun"]
+    upstreams:
+      - addr: 127.0.0.1
+        port: {default_port}
+    domain_upstreams:
+      - domains: ["apiproxy.niao.fun"]
+        upstreams:
+          - addr: 127.0.0.1
+            port: {port_a}
+      - domains: ["apiproxy2.niao.fun"]
+        upstreams:
+          - addr: 127.0.0.1
+            port: {port_b}
+"#
+    )
+}
+
+/// 优先级链：路由专属上游 > 域名专属上游 > 应用默认上游。
+/// 三个回显上游分别代表三种来源，配置里三条都写，验证真跑起来时选的是哪一个。
+fn precedence_config(default_port: u16, domain_port: u16, route_port: u16) -> String {
+    format!(
+        r#"
+server:
+  listen: ["127.0.0.1:0"]
+  admin:
+    listen: "127.0.0.1:0"
+
+applications:
+  - id: api
+    name: "优先级验证"
+    domains:
+      primary: "api.niao.fun"
+      aliases: ["api2.niao.fun"]
+    upstreams:
+      - addr: 127.0.0.1
+        port: {default_port}
+    domain_upstreams:
+      - domains: ["api.niao.fun"]
+        upstreams:
+          - addr: 127.0.0.1
+            port: {domain_port}
+    routes:
+      - path: "/special"
+        upstreams:
+          - addr: 127.0.0.1
+            port: {route_port}
+"#
+    )
+}
+
 fn config_for(upstream_port: u16) -> String {
     format!(
         r#"
@@ -233,6 +340,39 @@ fn alias_domain_routes_to_same_upstream() {
 }
 
 #[test]
+fn multiple_domains_share_one_listen_port() {
+    let exact = Upstream::start("from-exact");
+    let alias = Upstream::start("from-alias");
+    let long = Upstream::start("from-long-wildcard");
+    let wild = Upstream::start("from-catchall");
+    let cfg = write_config(
+        "vhost",
+        &vhost_config(exact.port, alias.port, long.port, wild.port),
+    );
+    let proxy = Proxy::start(&cfg);
+
+    // 全部请求打到 proxy.port 这一个端口；分流只靠 Host 头
+    for (host, want) in [
+        ("nas.home.lan", "from-exact"),
+        ("photos.home.lan", "from-alias"),
+        ("photo.home.lan", "from-alias"),
+        ("api.dev.home.lan", "from-long-wildcard"),
+        ("x.home.lan", "from-catchall"),
+        ("home.lan", "from-catchall"),
+    ] {
+        let resp = http_get(proxy.port, host, "/");
+        assert_eq!(status_of(&resp), 200, "Host {host} 响应: {resp}");
+        assert_eq!(body_of(&resp), want, "Host {host} 应转发到自己的上游");
+    }
+
+    // 多级子域不匹配一级通配；未配置域名不透传
+    let resp = http_get(proxy.port, "a.b.dev.home.lan", "/");
+    assert_eq!(status_of(&resp), 403, "多级通配应被拒绝: {resp}");
+    let resp = http_get(proxy.port, "evil.com", "/");
+    assert_eq!(status_of(&resp), 403, "未配置域名应被拒绝: {resp}");
+}
+
+#[test]
 fn unknown_host_is_denied_without_touching_upstream() {
     let upstream = Upstream::start("should-not-appear");
     let cfg = write_config("unknown", &config_for(upstream.port));
@@ -253,10 +393,16 @@ fn path_is_normalized_before_forwarding() {
     let cfg = write_config("normalize", &config_for(upstream.port));
     let proxy = Proxy::start(&cfg);
 
-    // 关键安全用例：路由按 /other 匹配，后端必须收到规范化后的路径
-    let resp = http_get(proxy.port, "nas.home.lan", "//x/../other/secret");
+    // 关键安全用例：路由按 /other 匹配，后端必须收到规范化后的路径。
+    // 用双斜杠（重复分隔符）触发规范化但不含 `..`——它应被规范化后正常转发。
+    let resp = http_get(proxy.port, "nas.home.lan", "//other/secret");
     assert_eq!(status_of(&resp), 200, "响应: {resp}");
     assert_eq!(body_of(&resp), "normalized");
+
+    // 回归（修复 C1）：含 `..` 的穿越路径必须被 WAF 拦截，不能放行到后端。
+    // 之前 dot 消解把 `%2e%2e`/`..` 抹掉导致穿越规则检测不到，此用例锁死修复。
+    let resp = http_get(proxy.port, "nas.home.lan", "/x/../other/secret");
+    assert_eq!(status_of(&resp), 403, "含 .. 的穿越路径应被拦截: {resp}");
 }
 
 #[test]
@@ -297,4 +443,66 @@ applications:
         stderr.contains("error") || stderr.contains("失败"),
         "应输出错误信息: {stderr}"
     );
+}
+
+#[test]
+fn per_domain_upstreams_in_one_app() {
+    let a = Upstream::start("to-7863");
+    let b = Upstream::start("to-7862");
+    let d = Upstream::start("default");
+    let cfg = write_config(
+        "domain-upstreams",
+        &domain_upstream_config(a.port, b.port, d.port),
+    );
+    let proxy = Proxy::start(&cfg);
+
+    // 同一个监听端口，两个域名各去各的源站
+    let resp = http_get(proxy.port, "apiproxy.niao.fun", "/v1/ping");
+    assert_eq!(status_of(&resp), 200, "响应: {resp}");
+    assert_eq!(body_of(&resp), "to-7863");
+
+    let resp = http_get(proxy.port, "apiproxy2.niao.fun", "/v1/ping");
+    assert_eq!(status_of(&resp), 200, "响应: {resp}");
+    assert_eq!(body_of(&resp), "to-7862");
+
+    // 没配域名级上游的别名回落应用默认上游
+    let resp = http_get(proxy.port, "apiproxy3.niao.fun", "/v1/ping");
+    assert_eq!(status_of(&resp), 200, "响应: {resp}");
+    assert_eq!(body_of(&resp), "default");
+
+    // 同一端口上的其他 Host 仍然被拒绝，域名分流没放宽 ACL
+    let resp = http_get(proxy.port, "evil.com", "/v1/ping");
+    assert_eq!(status_of(&resp), 403);
+}
+
+#[test]
+fn per_domain_upstream_precedence_end_to_end() {
+    let default_up = Upstream::start("from-default");
+    let domain_up = Upstream::start("from-domain");
+    let route_up = Upstream::start("from-route");
+    let cfg = write_config(
+        "precedence",
+        &precedence_config(default_up.port, domain_up.port, route_up.port),
+    );
+    let proxy = Proxy::start(&cfg);
+
+    // 配了域名专属上游的域名 → 走域名上游
+    let resp = http_get(proxy.port, "api.niao.fun", "/");
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert_eq!(body_of(&resp), "from-domain", "域名专属上游应生效");
+
+    // 没配域名专属上游的别名 → 回落应用默认
+    let resp = http_get(proxy.port, "api2.niao.fun", "/");
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert_eq!(body_of(&resp), "from-default", "未配域名上游应回落默认");
+
+    // 命中路由专属上游 → 路由优先于域名
+    let resp = http_get(proxy.port, "api.niao.fun", "/special");
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert_eq!(body_of(&resp), "from-route", "路由专属上游应优先于域名上游");
+
+    // 同一路径在别的域名上仍然走该域名的上游（路由只覆盖自己的路径）
+    let resp = http_get(proxy.port, "api2.niao.fun", "/special");
+    assert_eq!(status_of(&resp), 200, "{resp}");
+    assert_eq!(body_of(&resp), "from-route", "路由对同一应用的域名都生效");
 }

@@ -9,6 +9,7 @@ pub mod certs;
 pub mod geoip;
 pub mod leichi;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -31,6 +32,61 @@ use homewaf_proxy::{
 };
 use homewaf_store::{CertificateRow, Store};
 use serde::{Deserialize, Serialize};
+
+/// 热重载防抖窗口：窗口内多次保存只触发一次全量重建，避免连续点保存时
+/// 每次都跑一遍昂贵的全量 load（拉规则包 + 重建引擎 + 全库读取）。
+const RELOAD_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 防抖重载的共享调度器。挂在静态上而不是 `AdminState`，是因为 `AdminState`
+/// 在单测里手工构造，加字段会牵连一大片测试；重载调度是进程级资源，静态更贴切。
+static RELOAD_SCHEDULER: std::sync::OnceLock<ReloadScheduler> = std::sync::OnceLock::new();
+
+/// 重载合并器：一扇防抖窗口 + 一把互斥锁 + 一个"是否已有后台任务在跑"标志。
+///
+/// 三个问题一起解决：
+/// - 保存接口同步全量重建（拉规则包 + 重建检测引擎 + 全库读取）放在 axum 请求线程里，
+///   规则包一多就卡几秒 → 现在只写入 DB 并登记一次"延迟生效"，立即返回，实际重载丢到后台。
+/// - 连续保存（比如批量改规则）每次都全量重建 → 防抖窗口内合并成一次。
+/// - 并发写没有互斥 → 互斥锁让并发保存串行，且同一时间只有一个后台重载在跑，
+///   其余请求只置位 `pending`，由在跑的任务收尾时补一刀，不会漏也不会重。
+struct ReloadScheduler {
+    mutex: tokio::sync::Mutex<()>,
+    timer: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    running: std::sync::atomic::AtomicBool,
+    pending: std::sync::atomic::AtomicBool,
+    force: std::sync::atomic::AtomicBool,
+}
+
+fn reload_scheduler() -> &'static ReloadScheduler {
+    RELOAD_SCHEDULER.get_or_init(|| ReloadScheduler {
+        mutex: tokio::sync::Mutex::new(()),
+        timer: std::sync::Mutex::new(None),
+        running: std::sync::atomic::AtomicBool::new(false),
+        pending: std::sync::atomic::AtomicBool::new(false),
+        force: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
+/// 生成一个进程内唯一、适合当主键的短 id（如 `rule-9f1c2a-7`）。
+///
+/// 之前的规则 id 用秒级时间戳，同一秒建两条规则就撞车互相覆盖；应用 id 也靠手填。
+/// 这里用「纳秒时间戳 + 随机数 + 原子自增」三重打散，同一毫秒并发也撞不了：
+/// - 纳秒时间戳保证单调大趋势且区分秒级/毫秒级并发；
+/// - 随机数兜住多线程同一纳秒抢到的极端情况；
+/// - 原子计数是最后一道闸，单进程内绝不重复。
+fn gen_unique_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    // 进程内伪随机：地址熵 + 计数，够用且不需要额外依赖
+    let rand = (nanos ^ ((&COUNTER as *const _ as u64) << 17).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        % 0xFFFF;
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{nanos:x}-{rand:x}{seq:x}")
+}
 
 /// 管理服务的共享状态。
 pub struct AdminState {
@@ -800,6 +856,9 @@ pub fn router(state: Ctx) -> Router {
         .route("/api/geoip", get(geoip_status))
         .route("/api/geoip/download", post(download_geoip))
         .route("/api/apps", get(list_apps).post(upsert_app))
+        .route("/api/vhosts", get(vhost_routes))
+        .route("/api/vhosts/forward", post(set_domain_forward))
+        .route("/api/vhosts/forward/delete", post(delete_domain_forward))
         .route("/api/apps/{id}", get(get_app).delete(delete_app))
         .route("/api/apps/{id}/enabled", post(set_app_enabled))
         .route("/api/apps/{id}/features", post(set_app_features))
@@ -822,6 +881,7 @@ pub fn router(state: Ctx) -> Router {
         .route("/api/bans/{ip}", delete(unban))
         .route("/api/events", get(list_events))
         .route("/api/events/export", get(export_events))
+        .route("/api/events/{id}", get(get_event))
         .route("/api/logs", get(list_logs))
         .route("/api/feeds", get(list_feeds).post(upsert_feed))
         .route("/api/feeds/{name}", delete(delete_feed))
@@ -868,6 +928,8 @@ pub fn router(state: Ctx) -> Router {
         )
         .route("/api/settings", get(get_all_settings))
         .route("/api/settings/{key}", get(get_setting).put(put_setting))
+        // 一键切换 ACL 默认策略：白名单模式 = 只放行白名单与内网，不用再维护黑名单
+        .route("/api/acl/mode", get(get_acl_mode).post(set_acl_mode))
         .route("/api/system/info", get(system_info))
         .route("/api/system/backup", get(system_backup))
         .route("/api/system/prune", post(system_prune))
@@ -974,11 +1036,15 @@ struct Stats {
     apps: usize,
     upstreams: usize,
     acl_rules: usize,
+    /// ACL 默认策略：blacklist（只拦黑名单）或 whitelist（只放白名单+内网）
+    acl_mode: homewaf_config::AclMode,
     active_bans: usize,
     events_total: usize,
     events_blocked: usize,
     detect_rules: usize,
     observe_mode: bool,
+    /// 当前活跃连接总数（实时，含不限流的应用）。`limiter` 进程级共享，reload 不清零。
+    active_conns: usize,
     /// 最近 24 小时按小时聚合：时间戳、总数、拦截数
     hourly: Vec<HourBucket>,
     /// 最近 24 小时的攻击类型分布
@@ -1052,11 +1118,13 @@ async fn stats(
         apps: state.router.len(),
         upstreams: state.upstream_count(),
         acl_rules: state.rule_count(),
+        acl_mode: state.acl.mode(),
         active_bans: ctx.bans.active_count(now.max(0) as u64),
         events_total: ctx.store.event_count().unwrap_or(0),
         events_blocked,
         detect_rules: state.detection_rule_count(),
         observe_mode: state.engine.is_observe_mode(),
+        active_conns: state.limiter.connection_table().total_conns(),
         hourly,
         categories,
         range,
@@ -1286,6 +1354,9 @@ fn events_with_geo(ctx: &AdminState, events: Vec<homewaf_store::Event>) -> Vec<s
         .zip(parsed)
         .map(|(e, p)| {
             let base = p.and_then(|_| geos.next().flatten());
+            // 先用完整 headers 提取上游 geo 信息，再把它从返回体里剔除：
+            // headers 是完整请求头快照（可能很大），列表/摘要根本用不到，
+            // 只有点进详情才按 id 单独拉（见 get_event_by_id + /api/events/{id}）。
             let upstream = geoip::upstream_geo(&e.headers, &secret);
             let geo = geoip::overlay_upstream(base, upstream);
             let mut value = serde_json::to_value(&e).unwrap_or(serde_json::Value::Null);
@@ -1294,6 +1365,9 @@ fn events_with_geo(ctx: &AdminState, events: Vec<homewaf_store::Event>) -> Vec<s
                     "geo".to_string(),
                     serde_json::to_value(geo).unwrap_or(serde_json::Value::Null),
                 );
+            }
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("headers");
             }
             value
         })
@@ -2113,6 +2187,851 @@ async fn screen(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
 // 应用
 // ============================================================
 
+// ============================================================
+// 域名转发（vhost）：把「同端口多域名」的实时生效关系摊开给控制台
+// ============================================================
+
+/// 一条域名转发关系：Host → 应用 → 上游/目标 → 证书。
+#[derive(Debug, Clone, Serialize)]
+struct VhostEntry {
+    host: String,
+    /// 主域名 / 别名 / 通配子域 / 正则
+    host_kind: String,
+    app_id: String,
+    app_name: String,
+    enabled: bool,
+    access_mode: String,
+    tls_mode: String,
+    /// 上游或目标摘要（域名专属上游优先）
+    upstream: String,
+    /// 应用默认上游（清空域名专属上游后回落到这里）
+    default_upstream: String,
+    /// 该域名是否配了自己的源站（false = 走应用默认上游）
+    dedicated_upstream: bool,
+    /// 该域名实际生效的监听端口（用于「新增转发」回填）
+    listen_ports: Vec<u16>,
+    /// 该域名握手时会用到的证书说明
+    cert: String,
+    cert_state: String,
+    routes: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct VhostGroup {
+    /// "80" / "443" / "8443" / "any"
+    port: String,
+    /// 静态 HTTP / 静态 HTTPS / 动态端口 / 任意端口
+    kind: String,
+    protocol: String,
+    /// 同一动态端口混用 HTTPS 与纯 HTTP 时的提示
+    tls_warning: Option<String>,
+    /// 该端口上「监听端口留空」的应用也按 Host 可达的数量
+    reachable_any: usize,
+    /// 这些条目是否已展开进 `domains`（静态端口展开，动态端口只给计数）
+    expanded_any: bool,
+    domains: Vec<VhostEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct VhostSummary {
+    apps: usize,
+    enabled_apps: usize,
+    domains: usize,
+    ports: usize,
+    shared_ports: usize,
+    max_domains_per_port: usize,
+    cert_count: usize,
+    has_sni: bool,
+    http_listen: Vec<String>,
+    tls_listen: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct VhostData {
+    summary: VhostSummary,
+    groups: Vec<VhostGroup>,
+}
+
+fn host_kind(domain: &str, is_primary: bool) -> String {
+    if let Some(rest) = domain.strip_prefix("*.") {
+        let _ = rest;
+        "通配子域".to_string()
+    } else if domain.starts_with('~') {
+        "正则".to_string()
+    } else if is_primary {
+        "主域名".to_string()
+    } else {
+        "别名".to_string()
+    }
+}
+
+fn upstream_label(app: &Application) -> String {
+    match app.access_mode {
+        homewaf_config::AccessMode::Static => {
+            format!("静态目录 {}", app.static_site.root)
+        }
+        homewaf_config::AccessMode::Redirect => {
+            format!("→ {}", app.redirect.target)
+        }
+        _ => app
+            .upstreams
+            .iter()
+            .map(|u| match u.target() {
+                Ok(t) => format!("{}://{}:{}", scheme_label(t.scheme), t.host, t.port),
+                Err(_) => u.addr.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+fn scheme_label(s: homewaf_config::Scheme) -> &'static str {
+    use homewaf_config::Scheme;
+    match s {
+        Scheme::Http => "http",
+        Scheme::Https => "https",
+        Scheme::Grpc => "grpc",
+        Scheme::Ws => "ws",
+        Scheme::Wss => "wss",
+    }
+}
+
+fn access_label(m: homewaf_config::AccessMode) -> &'static str {
+    use homewaf_config::AccessMode;
+    match m {
+        AccessMode::Proxy => "反向代理",
+        AccessMode::Static => "静态站点",
+        AccessMode::Redirect => "重定向",
+    }
+}
+
+fn tls_label(m: homewaf_config::TlsMode) -> &'static str {
+    use homewaf_config::TlsMode;
+    match m {
+        TlsMode::Auto => "自动(按域名)",
+        TlsMode::Manual => "手动指定",
+        TlsMode::Off => "关闭",
+    }
+}
+
+/// 证书按域名匹配（与 `CertMap::resolve` 同样的精确 → 一级通配 → 默认优先级）。
+fn cert_for_domain(domain: &str, certs: &[CertificateRow]) -> (String, String) {
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    // 精确
+    for row in certs {
+        if split_domains(&row.domains)
+            .iter()
+            .any(|x| x.trim().trim_end_matches('.').to_ascii_lowercase() == d)
+        {
+            return (row.name.clone(), "exact".to_string());
+        }
+    }
+    // 一级通配
+    if let Some(pos) = d.find('.') {
+        let wildcard = format!("*{}", &d[pos..]);
+        for row in certs {
+            if split_domains(&row.domains)
+                .iter()
+                .any(|x| x.trim().trim_end_matches('.').to_ascii_lowercase() == wildcard)
+            {
+                return (row.name.clone(), "wildcard".to_string());
+            }
+        }
+    }
+    // 默认证书
+    if let Some(row) = certs
+        .iter()
+        .find(|r| r.is_default && !r.key_pem.trim().is_empty())
+    {
+        return (format!("{}（默认）", row.name), "default".to_string());
+    }
+    if certs.iter().any(|r| !r.key_pem.trim().is_empty()) {
+        return ("默认证书".to_string(), "default".to_string());
+    }
+    ("未配置".to_string(), "none".to_string())
+}
+
+/// 某个域名在该应用内的实际回源目标。
+///
+/// 优先级与运行时一致：**域名专属上游 > 应用默认上游**（路由专属上游按路径
+/// 再细分，域名级展示看不出来，只给数量）。这让「同端口多域名各去各的源站」
+/// 在控制台一眼可见，而不是所有域名都显示同一个默认上游。
+fn domain_upstream_label(app: &Application, host: &str) -> (String, bool) {
+    if !matches!(app.access_mode, homewaf_config::AccessMode::Proxy) {
+        return (upstream_label(app), false);
+    }
+    let host_norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let matched = app.domain_upstreams.iter().find(|rule| {
+        rule.domains.iter().any(|d| {
+            let d_norm = d.trim().trim_end_matches('.').to_ascii_lowercase();
+            d_norm == host_norm
+                || d_norm.strip_prefix("*.").is_some_and(|suffix| {
+                    host_norm.ends_with(suffix) && {
+                        // 一级通配：host 只比 suffix 多一段
+                        let prefix = &host_norm[..host_norm.len() - suffix.len()];
+                        prefix.ends_with('.') && !prefix[..prefix.len() - 1].contains('.')
+                    }
+                })
+        })
+    });
+
+    match matched {
+        Some(rule) if !rule.upstreams.is_empty() => (upstreams_label(&rule.upstreams), true),
+        _ => (upstream_label(app), false),
+    }
+}
+
+fn upstreams_label(upstreams: &[homewaf_config::Upstream]) -> String {
+    upstreams
+        .iter()
+        .map(|u| match u.target() {
+            Ok(t) => format!("{}://{}:{}", scheme_label(t.scheme), t.host, t.port),
+            Err(_) => u.addr.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// 构造一个应用的全部 Host 条目（主域名 + 别名）。
+fn vhost_entries(app: &Application, certs: &[CertificateRow]) -> Vec<VhostEntry> {
+    let mut hosts: Vec<(String, bool)> = vec![(app.domains.primary.clone(), true)];
+    for alias in &app.domains.aliases {
+        hosts.push((alias.clone(), false));
+    }
+    hosts
+        .into_iter()
+        .map(|(host, primary)| {
+            let (cert, cert_state) = cert_for_domain(&host, certs);
+            let (upstream, dedicated) = domain_upstream_label(app, &host);
+            VhostEntry {
+                host_kind: host_kind(&host, primary),
+                host,
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                enabled: app.enabled,
+                access_mode: access_label(app.access_mode).to_string(),
+                tls_mode: tls_label(app.tls.mode).to_string(),
+                upstream,
+                default_upstream: upstream_label(app),
+                dedicated_upstream: dedicated,
+                listen_ports: app.listen_ports.clone(),
+                cert,
+                cert_state,
+                routes: app.routes.len(),
+            }
+        })
+        .collect()
+}
+
+/// `GET /api/vhosts`：按端口分组展示域名转发关系。数据来自运行时状态，
+/// 因此就是当前真正生效的路由（含热重载后的改动），不是配置文件快照。
+async fn vhost_routes(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+
+    let state = ctx.shared.load_full();
+    let apps: Vec<Application> = state.router.apps().to_vec();
+    let certs = ctx.store.list_certificates().unwrap_or_default();
+
+    let http_ports: BTreeSet<u16> = ctx.listen.iter().filter_map(|a| addr_port(a)).collect();
+    let tls_ports: BTreeSet<u16> = ctx.tls_listen.iter().filter_map(|a| addr_port(a)).collect();
+
+    Json(build_vhost_data(
+        &apps,
+        &certs,
+        &http_ports,
+        &tls_ports,
+        !state.tls_certs.is_empty(),
+        &ctx.listen,
+        &ctx.tls_listen,
+    ))
+    .into_response()
+}
+
+/// 纯函数：把应用列表 + 证书 + 监听端口聚合成控制台用的分组数据。
+/// 抽出来便于单测覆盖「同端口多域名」「任意端口」「TLS 混用」等分支。
+fn build_vhost_data(
+    apps: &[Application],
+    certs: &[CertificateRow],
+    http_ports: &BTreeSet<u16>,
+    tls_ports: &BTreeSet<u16>,
+    has_sni: bool,
+    http_listen: &[String],
+    tls_listen: &[String],
+) -> VhostData {
+    // 分组：port -> 条目。显式声明端口的应用进对应组；
+    // 未声明端口（任意端口）的应用单独进 "any" 组。
+    let mut by_port: BTreeMap<u16, Vec<VhostEntry>> = BTreeMap::new();
+    let mut any_entries: Vec<VhostEntry> = Vec::new();
+    let mut enabled_apps = 0usize;
+
+    for app in apps {
+        if !app.enabled {
+            continue;
+        }
+        enabled_apps += 1;
+        let entries = vhost_entries(app, certs);
+        if app.listen_ports.is_empty() {
+            any_entries.extend(entries);
+        } else {
+            for &p in &app.listen_ports {
+                by_port.entry(p).or_default().extend(entries.clone());
+            }
+        }
+    }
+
+    // 静态监听端口即使没有应用显式声明也要建组。
+    // 「任意端口」应用在这些静态端口上确实可达，直接展开进组里，
+    // 用户才能一眼看到「一个 :80 上挂了 N 个域名」；动态端口不展开，
+    // 否则 12 应用 × 9 个声明端口会把页面刷屏。
+    let any_count = any_entries.len();
+    for &p in http_ports.iter().chain(tls_ports.iter()) {
+        by_port
+            .entry(p)
+            .or_default()
+            .extend(any_entries.iter().cloned());
+    }
+
+    let mut groups: Vec<VhostGroup> = Vec::new();
+    for (p, mut domains) in by_port {
+        // 未声明端口的应用在所有监听端口上都可达，标成「跟随任意端口」
+        // 但不逐端口复制（否则 12 应用 × 9 端口会刷屏）。用一条提示代替。
+        let is_static = http_ports.contains(&p) || tls_ports.contains(&p);
+        let kind = if http_ports.contains(&p) && !tls_ports.contains(&p) {
+            "静态 HTTP"
+        } else if tls_ports.contains(&p) && !http_ports.contains(&p) {
+            "静态 HTTPS"
+        } else if is_static {
+            "静态监听"
+        } else {
+            "动态端口"
+        };
+
+        // 协议只看「监听器怎么绑的」，不看应用 tls.mode：
+        // 静态 80 上挂 tls.mode=auto 的应用很常见（auto 仅表示证书按域名自动匹配），
+        // 这不等于 :80 跑 TLS；动态端口则由 app_declared_ports 按应用模式整体决定。
+        let (has_tls, has_plain) = if is_static {
+            (tls_ports.contains(&p), http_ports.contains(&p))
+        } else {
+            (
+                domains.iter().any(|e| e.tls_mode != "关闭"),
+                domains.iter().any(|e| e.tls_mode == "关闭"),
+            )
+        };
+        let protocol = if has_tls && has_plain {
+            "混合".to_string()
+        } else if has_tls {
+            "https".to_string()
+        } else {
+            "http".to_string()
+        };
+        let tls_warning = if !is_static && has_tls && has_plain {
+            Some(format!(
+                "端口 {p} 同时有 HTTPS 与纯 HTTP 应用，动态监听器按端口整体绑定 TLS，纯 HTTP 应用收不到明文请求"
+            ))
+        } else {
+            None
+        };
+
+        domains.sort_by(|a, b| {
+            a.app_id
+                .cmp(&b.app_id)
+                .then(a.host_kind.cmp(&b.host_kind))
+                .then(a.host.cmp(&b.host))
+        });
+        groups.push(VhostGroup {
+            port: p.to_string(),
+            kind: kind.to_string(),
+            protocol,
+            tls_warning,
+            // 只有静态端口展开了任意端口应用；动态端口给个计数提示即可
+            reachable_any: any_count,
+            expanded_any: is_static,
+            domains,
+        });
+    }
+
+    // 只有「完全没有静态监听端口」时才单独列「任意端口」组。
+    // 有静态端口时，这些域名已经展开进各静态端口组了，再单列一遍就是同一批域名
+    // 在页面上出现两次——用户看到的「同端口 N 域」会翻倍，反而更难读。
+    let has_static = http_ports.iter().chain(tls_ports.iter()).next().is_some();
+    if !any_entries.is_empty() && !has_static {
+        any_entries.sort_by(|a, b| a.app_id.cmp(&b.app_id).then(a.host.cmp(&b.host)));
+        groups.push(VhostGroup {
+            port: "any".to_string(),
+            kind: "任意端口".to_string(),
+            protocol: "跟随监听".to_string(),
+            tls_warning: None,
+            reachable_any: 0,
+            expanded_any: false,
+            domains: any_entries,
+        });
+    }
+
+    // 静态端口在前、按端口升序；"any" 放最后
+    groups.sort_by_key(|g| {
+        let order = if g.port == "any" { u32::MAX } else { 0 };
+        let num = g.port.parse::<u32>().unwrap_or(0);
+        (order, num)
+    });
+
+    let all_domain_count: usize = apps
+        .iter()
+        .filter(|a| a.enabled)
+        .map(|a| 1 + a.domains.aliases.len())
+        .sum();
+    let shared_ports = groups
+        .iter()
+        .filter(|g| g.port != "any" && g.domains.len() > 1)
+        .count();
+    let max_domains_per_port = groups.iter().map(|g| g.domains.len()).max().unwrap_or(0);
+
+    VhostData {
+        summary: VhostSummary {
+            apps: apps.len(),
+            enabled_apps,
+            domains: all_domain_count,
+            ports: groups.iter().filter(|g| g.port != "any").count(),
+            shared_ports,
+            max_domains_per_port,
+            cert_count: certs.len(),
+            has_sni,
+            http_listen: http_listen.to_vec(),
+            tls_listen: tls_listen.to_vec(),
+        },
+        groups,
+    }
+}
+
+/// `POST /api/vhosts/forward`：给一个域名设置转发目标。
+///
+/// **运营视角的接口**：只要求「域名」和「转发到」两个字段。运营不需要知道
+/// 应用、别名、监听端口这些内部概念——
+///
+/// - 域名已属于某个应用 → 就改那个应用的这条域名映射；
+/// - 域名还没被任何应用接管 → 自动建一个应用（id 由域名生成）把它接进来，
+///   并同时设成应用默认上游，保证只有一个域名时也立刻可用；
+/// - `upstream` 为空 → 取消该域名的专属源站，回落到应用默认上游。
+///
+/// 之所以允许自动建应用：让运营为了「配一个转发」先去理解应用模型、加别名、
+/// 再回来配映射，是把内部结构强加给使用者。这里把这三步压成一步。
+#[derive(Debug, serde::Deserialize)]
+struct DomainForwardReq {
+    /// 归属应用。留空时按域名自动定位或自动创建。
+    #[serde(default)]
+    app_id: String,
+    host: String,
+    /// `地址:端口` / `http://地址:端口`；空字符串 = 删除域名专属源站
+    #[serde(default)]
+    upstream: String,
+    /// 这个域名从哪些端口进来；空 = 任意端口（跟随全局监听）
+    #[serde(default)]
+    listen_ports: Vec<u16>,
+}
+
+/// 从域名生成应用 id：只保留小写字母数字与横线。
+///
+/// `apiproxy.niao.fun` → `apiproxy-niao-fun`。冲突时调用方会加后缀。
+fn app_id_from_host(host: &str) -> String {
+    let mut id: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    // 压掉连续横线并去掉首尾横线：应用 id 的校验规则不接受这些
+    while id.contains("--") {
+        id = id.replace("--", "-");
+    }
+    let id = id.trim_matches('-').to_string();
+    if id.is_empty() {
+        "site".to_string()
+    } else {
+        id
+    }
+}
+
+async fn set_domain_forward(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(req): Json<DomainForwardReq>,
+) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+
+    let host = req.host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return (StatusCode::BAD_REQUEST, "域名不能为空").into_response();
+    }
+    if let Err(e) = homewaf_config::validate_domain(&host) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("域名 `{host}` 不合法：{e}"),
+        )
+            .into_response();
+    }
+
+    let spec = req.upstream.trim();
+    let parsed = if spec.is_empty() {
+        None
+    } else {
+        match parse_upstream_spec(spec) {
+            Some(u) => Some(u),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("转发地址 `{spec}` 格式不对，应为 地址:端口 或 http://地址:端口"),
+                )
+                    .into_response()
+            }
+        }
+    };
+
+    let mut apps: Vec<Application> = match ctx.store.list_applications() {
+        Ok(a) => a,
+        Err(e) => return internal(e).into_response(),
+    };
+
+    // 1) 定位应用：显式指定 > 该域名已归属的应用 > 新建
+    let explicit = req.app_id.trim();
+    let index = if explicit.is_empty() {
+        apps.iter().position(|a| {
+            std::iter::once(&a.domains.primary)
+                .chain(a.domains.aliases.iter())
+                .any(|d| d.trim().trim_end_matches('.').eq_ignore_ascii_case(&host))
+        })
+    } else {
+        match apps.iter().position(|a| a.id == explicit) {
+            Some(i) => Some(i),
+            None => {
+                return (StatusCode::NOT_FOUND, format!("应用 {explicit} 不存在")).into_response()
+            }
+        }
+    };
+
+    let mut created = false;
+    let index = match index {
+        Some(i) => i,
+        None => {
+            // 新建应用：域名作主域名，转发地址同时作为应用默认上游，
+            // 这样即使只有这一个域名，请求也能直接回源。
+            let base = app_id_from_host(&host);
+            let taken: std::collections::HashSet<&str> =
+                apps.iter().map(|a| a.id.as_str()).collect();
+            let mut id = base.clone();
+            let mut n = 2;
+            while taken.contains(id.as_str()) {
+                id = format!("{base}-{n}");
+                n += 1;
+            }
+            apps.push(Application {
+                id,
+                name: host.clone(),
+                enabled: true,
+                domains: homewaf_config::Domains {
+                    primary: host.clone(),
+                    aliases: Vec::new(),
+                },
+                listen_ports: Vec::new(),
+                upstreams: parsed.clone().into_iter().collect(),
+                domain_upstreams: Vec::new(),
+                routes: Vec::new(),
+                tls: Default::default(),
+                policy: Default::default(),
+                lb: Default::default(),
+                timeouts: Default::default(),
+                health_check: Default::default(),
+                retry: Default::default(),
+                headers: Default::default(),
+                websocket: false,
+                expires_at: None,
+                description: String::new(),
+                group: String::new(),
+                access_mode: homewaf_config::AccessMode::Proxy,
+                static_site: Default::default(),
+                redirect: Default::default(),
+                features: Default::default(),
+                tamper: Default::default(),
+            });
+            created = true;
+            apps.len() - 1
+        }
+    };
+
+    let app = &mut apps[index];
+    let app_id = app.id.clone();
+
+    // 2) 域名归到这个应用下：不是主域名就补进别名
+    let is_primary = app
+        .domains
+        .primary
+        .trim()
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(&host);
+    if !is_primary {
+        let already = app
+            .domains
+            .aliases
+            .iter()
+            .any(|d| d.trim().trim_end_matches('.').eq_ignore_ascii_case(&host));
+        if !already {
+            if app.domains.aliases.len() >= 10 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("应用 {app_id} 的别名域名已达上限（10 个）"),
+                )
+                    .into_response();
+            }
+            app.domains.aliases.push(host.clone());
+        }
+    }
+
+    // 3) 写域名级上游：先摘掉该域名的旧规则，再按需写入新的一条
+    for rule in app.domain_upstreams.iter_mut() {
+        rule.domains
+            .retain(|d| !d.trim().trim_end_matches('.').eq_ignore_ascii_case(&host));
+    }
+    app.domain_upstreams.retain(|r| !r.domains.is_empty());
+
+    if let Some(up) = parsed.clone() {
+        // 应用只有这一个域名时，直接写默认上游：
+        // 少一层 domain_upstreams，配置和界面上都不会出现「专属/默认」两条一样的记录。
+        let single = app.domains.aliases.is_empty();
+        if single {
+            app.upstreams = vec![up];
+        } else {
+            // 应用还没有默认上游时顺手补上，否则清空该域名映射会变成没有源站
+            if app.upstreams.is_empty() {
+                app.upstreams = vec![up.clone()];
+            }
+            app.domain_upstreams.push(homewaf_config::DomainUpstream {
+                domains: vec![host.clone()],
+                upstreams: vec![up],
+            });
+        }
+    }
+
+    // 4) 监听端口：显式给了就覆盖（一个域名一条规则，运营填什么就是什么）
+    if !req.listen_ports.is_empty() {
+        app.listen_ports = req.listen_ports.clone();
+    }
+
+    if let Err(e) = validate_app(&ctx, app) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
+
+    let now = homewaf_acl::now_unix();
+    let snapshot = app.clone();
+    if let Err(e) = ctx.store.upsert_application(
+        &app_id,
+        &snapshot.domains.primary,
+        snapshot.enabled,
+        &snapshot,
+        now,
+    ) {
+        return internal(e).into_response();
+    }
+
+    let ctx2 = AdminState {
+        store: ctx.store.clone(),
+        shared: ctx.shared.clone(),
+        bans: ctx.bans.clone(),
+        allow_regex: ctx.allow_regex,
+        geoip: ctx.geoip.clone(),
+        metrics: ctx.metrics.clone(),
+        sessions: ctx.sessions.clone(),
+        login_failures: ctx.login_failures.clone(),
+        totp_last: ctx.totp_last.clone(),
+        log_dir: ctx.log_dir.clone(),
+        data_dir: ctx.data_dir.clone(),
+        started_at: ctx.started_at,
+        listen: ctx.listen.clone(),
+        tls_listen: ctx.tls_listen.clone(),
+        admin_addr: ctx.admin_addr.clone(),
+    };
+    let rollback_app = snapshot.clone();
+    match tokio::task::spawn_blocking(move || reload_state_sync(&ctx2, false)).await {
+        Ok(Ok(())) => Json(serde_json::json!({
+            "ok": true,
+            "app_id": app_id,
+            "host": host,
+            "upstream": spec,
+            "removed": spec.is_empty(),
+            "created": created,
+        }))
+        .into_response(),
+        Ok(Err(e)) => {
+            // 回滚：新建的应用直接删掉，已有的恢复旧内容
+            let _ = if created {
+                ctx.store.delete_application(&app_id).map(|_| ())
+            } else {
+                ctx.store.upsert_application(
+                    &rollback_app.id,
+                    &rollback_app.domains.primary,
+                    rollback_app.enabled,
+                    &rollback_app,
+                    now,
+                )
+            };
+            let _ = reload_state(&ctx);
+            (StatusCode::BAD_REQUEST, format!("配置无效，已回滚：{e}")).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("重载任务异常：{e}"),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/vhosts/forward/delete`：把一个域名从 WAF 上摘掉。
+///
+/// 语义按运营的理解来：这个域名不再转发。
+/// - 应用只有这一个域名 → 删掉整个应用（否则会留下一个没有域名的空壳）；
+/// - 应用还有别的域名 → 从别名里摘掉，并清掉它的专属上游；
+///   如果摘的是主域名，把第一个别名提升为主域名。
+#[derive(Debug, serde::Deserialize)]
+struct DomainRemoveReq {
+    host: String,
+}
+
+async fn delete_domain_forward(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(req): Json<DomainRemoveReq>,
+) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    let host = req.host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return (StatusCode::BAD_REQUEST, "域名不能为空").into_response();
+    }
+
+    let apps: Vec<Application> = match ctx.store.list_applications() {
+        Ok(a) => a,
+        Err(e) => return internal(e).into_response(),
+    };
+    let Some(mut app) = apps.into_iter().find(|a| {
+        std::iter::once(&a.domains.primary)
+            .chain(a.domains.aliases.iter())
+            .any(|d| d.trim().trim_end_matches('.').eq_ignore_ascii_case(&host))
+    }) else {
+        return (StatusCode::NOT_FOUND, format!("域名 {host} 没有接入")).into_response();
+    };
+
+    let now = homewaf_acl::now_unix();
+    let app_id = app.id.clone();
+    let remove_whole_app = app.domains.aliases.is_empty();
+
+    if remove_whole_app {
+        if let Err(e) = ctx.store.delete_application(&app_id) {
+            return internal(e).into_response();
+        }
+    } else {
+        let is_primary = app
+            .domains
+            .primary
+            .trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&host);
+        app.domains
+            .aliases
+            .retain(|d| !d.trim().trim_end_matches('.').eq_ignore_ascii_case(&host));
+        if is_primary {
+            // 主域名被摘掉：提升第一个别名，避免应用变成没有主域名的非法配置
+            if let Some(next) = app.domains.aliases.first().cloned() {
+                app.domains.aliases.retain(|d| d != &next);
+                app.domains.primary = next;
+            }
+        }
+        for rule in app.domain_upstreams.iter_mut() {
+            rule.domains
+                .retain(|d| !d.trim().trim_end_matches('.').eq_ignore_ascii_case(&host));
+        }
+        app.domain_upstreams.retain(|r| !r.domains.is_empty());
+
+        if let Err(e) =
+            ctx.store
+                .upsert_application(&app.id, &app.domains.primary, app.enabled, &app, now)
+        {
+            return internal(e).into_response();
+        }
+    }
+
+    match reload_state(&ctx) {
+        Ok(()) => Json(serde_json::json!({
+            "ok": true,
+            "host": host,
+            "app_deleted": remove_whole_app,
+            "app_id": app_id,
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, format!("配置无效：{e}")).into_response(),
+    }
+}
+
+/// 解析 `地址:端口` / `http://地址:端口` / `https://地址:端口` 简写。
+///
+/// 控制台里让用户填一行字符串比开一张六列表格现实得多；这里把简写还原成
+/// 完整 `Upstream`。IPv6 用方括号（`[::1]:8080`）。
+fn parse_upstream_spec(spec: &str) -> Option<homewaf_config::Upstream> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = match spec.split_once("://") {
+        Some((s, r)) => {
+            let scheme = match s.to_ascii_lowercase().as_str() {
+                "http" => homewaf_config::Scheme::Http,
+                "https" => homewaf_config::Scheme::Https,
+                "grpc" => homewaf_config::Scheme::Grpc,
+                "ws" => homewaf_config::Scheme::Ws,
+                "wss" => homewaf_config::Scheme::Wss,
+                _ => return None,
+            };
+            (scheme, r.trim_end_matches('/'))
+        }
+        None => (homewaf_config::Scheme::Http, spec),
+    };
+
+    // IPv6 字面量：host 由方括号包住，端口在括号之后
+    let (addr, port) = if let Some(rest6) = rest.strip_prefix('[') {
+        let end = rest6.find(']')?;
+        let host = &rest6[..end];
+        let tail = &rest6[end + 1..];
+        let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        (host.to_string(), port)
+    } else {
+        match rest.rsplit_once(':') {
+            Some((host, port)) => match port.parse::<u16>() {
+                Ok(p) => (host.to_string(), Some(p)),
+                Err(_) => (rest.to_string(), None),
+            },
+            None => (rest.to_string(), None),
+        }
+    };
+
+    if addr.trim().is_empty() {
+        return None;
+    }
+    Some(homewaf_config::Upstream {
+        addr,
+        port,
+        scheme,
+        weight: 1,
+        backup: false,
+        max_conns: 128,
+        tls: None,
+    })
+}
+
 async fn list_apps(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     if !authorized(&ctx, &headers) {
         return unauthorized();
@@ -2392,10 +3311,28 @@ async fn scan_app_tamper(
 async fn upsert_app(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
-    Json(app): Json<Application>,
+    Json(mut app): Json<Application>,
 ) -> Response {
     if !authorized(&ctx, &headers) {
         return unauthorized();
+    }
+
+    // 新建（前端 blankApp 传空 id）时由后端生成全局唯一、单调自增的应用 ID。
+    // 之前让用户手填 id，填重了 `ON CONFLICT(id) DO UPDATE` 会静默覆盖已有应用——
+    // 数据被悄悄改写比报错更糟。现在空 id 走自增，从根上消除撞库覆盖；
+    // 非空 id 视为编辑已有应用，保留显式更新能力。
+    app.id = app.id.trim().to_string();
+    if app.id.is_empty() {
+        let existing: Vec<Application> = ctx.store.list_applications().unwrap_or_default();
+        let mut n = existing.len() as u64 + 1;
+        let taken: std::collections::HashSet<&str> =
+            existing.iter().map(|a| a.id.as_str()).collect();
+        // `app-{n}` 已被占（例如删过旧应用后 n 回退撞车）就一直往上找到空位，
+        // 保证生成的 id 绝不与现存应用冲突。
+        while taken.contains(format!("app-{n}").as_str()) {
+            n += 1;
+        }
+        app.id = format!("app-{n}");
     }
 
     // 先做完整校验再落库。写进去再校验的话，坏数据会留在库里，
@@ -2420,9 +3357,34 @@ async fn upsert_app(
         return internal(e).into_response();
     }
 
-    match reload_state(&ctx) {
-        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
-        Err(e) => {
+    // 关键路径：同步重建一次以"校验并生效"，但放到 blocking 线程跑，
+    // 不在 async worker 上卡别的请求。`force=false` 走规则包缓存，
+    // 校验阶段不触发网络拉取，只在缓存过期时才更新——保存要快。
+    // 失败时 `reload_state_sync` 不会替换运行态，这里负责把库里的脏数据回滚掉。
+    let ctx2 = AdminState {
+        store: ctx.store.clone(),
+        shared: ctx.shared.clone(),
+        bans: ctx.bans.clone(),
+        allow_regex: ctx.allow_regex,
+        geoip: ctx.geoip.clone(),
+        metrics: ctx.metrics.clone(),
+        sessions: ctx.sessions.clone(),
+        login_failures: ctx.login_failures.clone(),
+        totp_last: ctx.totp_last.clone(),
+        log_dir: ctx.log_dir.clone(),
+        data_dir: ctx.data_dir.clone(),
+        started_at: ctx.started_at,
+        listen: ctx.listen.clone(),
+        tls_listen: ctx.tls_listen.clone(),
+        admin_addr: ctx.admin_addr.clone(),
+    };
+    let app_id = app.id.clone();
+    match tokio::task::spawn_blocking(move || reload_state_sync(&ctx2, false)).await {
+        Ok(Ok(())) => {
+            Json(serde_json::json!({"ok": true, "id": app.id, "created": previous.is_none()}))
+                .into_response()
+        }
+        Ok(Err(e)) => {
             let rollback = match previous {
                 Some(prev) => ctx.store.upsert_application(
                     &prev.id,
@@ -2431,19 +3393,21 @@ async fn upsert_app(
                     &prev,
                     now,
                 ),
-                None => ctx.store.delete_application(&app.id).map(|_| ()),
+                None => ctx.store.delete_application(&app_id).map(|_| ()),
             };
-            // 回滚后再加载一次，尽量让运行态回到可用配置
-            let restore = reload_state(&ctx).err();
+            // 回滚后再在后台重载一次，把运行态拉回可用配置（不阻塞响应）。
+            let _ = reload_state(&ctx);
             let mut msg = format!("配置无效，已回滚：{e}");
             if let Err(re) = rollback {
                 msg.push_str(&format!("；回滚失败：{re}"));
             }
-            if let Some(re) = restore {
-                msg.push_str(&format!("；回滚后重载失败：{re}"));
-            }
             (StatusCode::BAD_REQUEST, msg).into_response()
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("重载任务异常：{e}"),
+        )
+            .into_response(),
     }
 }
 
@@ -2491,15 +3455,22 @@ fn os_listen_ports() -> std::collections::HashSet<u16> {
 /// 规则：
 /// - 80/443 这类**静态监听端口**是程序内置的默认端口，所有应用共享，重复声明不算冲突；
 /// - 管理面端口不能被应用占用；
-/// - 其余端口：已被其他应用声明、或已被系统其他进程监听的，保存时就拒绝并提示，
+/// - 其他应用声明过的动态端口：TLS 模式一致就可共享（同一个监听器按 Host/SNI
+///   分流多个域名），模式不一致要拒绝——动态端口按端口整体绑定 TLS，混用必有一方连不上；
+/// - 其余端口：被系统其他进程占着的，保存时就拒绝并提示，
 ///   而不是等运行时绑不上、流量悄悄进不来。
+///
+/// `other_apps` 的值是该端口上已有的 `(应用 id, 是否需要 TLS)` 列表。
+/// 共享端口的判定必须先于 `os_ports`：本进程已经为该端口起了动态监听器，
+/// `/proc` 里会显示成"被占用"，那时不能把同 WAF 的新应用误判成外部进程。
 fn check_listen_ports(
     ports: &[u16],
     reserved: &std::collections::HashSet<u16>,
     admin_port: Option<u16>,
-    other_apps: &std::collections::HashMap<u16, String>,
+    other_apps: &std::collections::HashMap<u16, Vec<(String, bool)>>,
     own_previous: &std::collections::HashSet<u16>,
     os_ports: &std::collections::HashSet<u16>,
+    needs_tls: bool,
 ) -> Result<(), String> {
     for &port in ports {
         if Some(port) == admin_port {
@@ -2508,8 +3479,18 @@ fn check_listen_ports(
         if reserved.contains(&port) {
             continue;
         }
-        if let Some(owner) = other_apps.get(&port) {
-            return Err(format!("端口 {port} 已被应用 `{owner}` 占用，请换一个端口"));
+        if let Some(owners) = other_apps.get(&port) {
+            if let Some((owner, other_tls)) = owners.iter().find(|(_, tls)| *tls != needs_tls) {
+                let mode = if *other_tls { "HTTPS" } else { "纯 HTTP" };
+                let mine = if needs_tls { "HTTPS" } else { "纯 HTTP" };
+                return Err(format!(
+                    "端口 {port} 已由应用 `{owner}` 以 {mode} 模式占用，与本应用的 {mine} 模式不一致；\
+                     动态端口按端口整体绑定 TLS，请统一 tls.mode 或换一个端口"
+                ));
+            }
+            // TLS 模式一致：这是同一端口上的多域名复用，按 Host/SNI 分流即可。
+            // 直接放行，跳过后面的系统端口检查（该端口正是本 WAF 自己监听的）。
+            continue;
         }
         // 本应用原先声明的端口仍握在自己手里（动态监听不做热卸载），更新时不算冲突
         if own_previous.contains(&port) {
@@ -2550,6 +3531,60 @@ fn validate_app(ctx: &AdminState, app: &Application) -> Result<(), String> {
 
     if app.listen_ports.contains(&0) {
         return Err("监听端口不能为 0".into());
+    }
+
+    // 域名级上游：允许同一应用内不同域名各自回源，但域名必须属于该应用，
+    // 且不能重复写（重复时先出现的生效，后写的静默失效比报错更糟）。
+    let own_domains: std::collections::HashSet<String> = std::iter::once(&app.domains.primary)
+        .chain(app.domains.aliases.iter())
+        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+        .collect();
+    let mut seen_du: std::collections::HashMap<String, usize> = Default::default();
+    for (i, rule) in app.domain_upstreams.iter().enumerate() {
+        if rule.domains.is_empty() {
+            return Err(format!("域名级上游 {} 至少要写一个域名", i + 1));
+        }
+        for (j, domain) in rule.domains.iter().enumerate() {
+            homewaf_config::validate_domain(domain)
+                .map_err(|e| format!("域名级上游 {} 的域名 {} 非法：{e}", i + 1, j + 1))?;
+            let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !own_domains.contains(&key) {
+                return Err(format!(
+                    "域名 `{domain}` 不在该应用的主域名/别名里，请先把它加到别名域名"
+                ));
+            }
+            if let Some(prev) = seen_du.insert(key, i) {
+                return Err(format!(
+                    "域名 `{domain}` 在域名级上游 {} 与 {} 里重复",
+                    prev + 1,
+                    i + 1
+                ));
+            }
+        }
+        for (j, u) in rule.upstreams.iter().enumerate() {
+            if u.addr.trim().is_empty() {
+                return Err(format!(
+                    "域名级上游 {} 的第 {} 个上游地址不能为空",
+                    i + 1,
+                    j + 1
+                ));
+            }
+            if u.port == Some(0) {
+                return Err(format!(
+                    "域名级上游 {} 的第 {} 个上游端口不能为 0",
+                    i + 1,
+                    j + 1
+                ));
+            }
+            if homewaf_config::looks_like_broken_ip(&u.addr) {
+                return Err(format!(
+                    "域名级上游 {} 的第 {} 个地址 `{}` 看起来像 IP 但格式不对（多段或超范围），请检查",
+                    i + 1,
+                    j + 1,
+                    u.addr
+                ));
+            }
+        }
     }
 
     match app.access_mode {
@@ -2611,8 +3646,9 @@ fn validate_app(ctx: &AdminState, app: &Application) -> Result<(), String> {
         }
     }
 
-    // 监听端口占用：80/443 是程序默认的共享端口，多应用共用不冲突；
-    // 其他端口一旦被别的应用或系统进程占着就绑不上，保存时就提示，
+    // 监听端口占用：静态监听端口是所有应用共享的默认端口；其他应用声明过的
+    // 动态端口只要 TLS 模式一致，就是「同端口多域名」的合法复用，按 Host/SNI
+    // 分流。TLS 模式不一致或端口被外部进程占着时，保存时就提示，
     // 免得用户以为保存成功、实际流量进不来。
     let reserved: std::collections::HashSet<u16> = ctx
         .listen
@@ -2621,17 +3657,22 @@ fn validate_app(ctx: &AdminState, app: &Application) -> Result<(), String> {
         .filter_map(|addr| addr_port(addr))
         .collect();
     let admin_port = addr_port(&ctx.admin_addr);
-    let mut other_ports: std::collections::HashMap<u16, String> = Default::default();
+    let mut other_ports: std::collections::HashMap<u16, Vec<(String, bool)>> = Default::default();
     let mut own_previous: std::collections::HashSet<u16> = Default::default();
     for other in existing.iter().filter(|a| a.enabled) {
         if mine(other) {
             own_previous.extend(other.listen_ports.iter().copied());
         } else {
+            let other_tls = !matches!(other.tls.mode, homewaf_config::TlsMode::Off);
             for &port in &other.listen_ports {
-                other_ports.entry(port).or_insert_with(|| other.id.clone());
+                other_ports
+                    .entry(port)
+                    .or_default()
+                    .push((other.id.clone(), other_tls));
             }
         }
     }
+    let needs_tls = !matches!(app.tls.mode, homewaf_config::TlsMode::Off);
     check_listen_ports(
         &app.listen_ports,
         &reserved,
@@ -2639,6 +3680,7 @@ fn validate_app(ctx: &AdminState, app: &Application) -> Result<(), String> {
         &other_ports,
         &own_previous,
         &os_listen_ports(),
+        needs_tls,
     )?;
 
     Ok(())
@@ -2721,6 +3763,9 @@ async fn list_rules(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
 
 const DETECT_RULES_KEY: &str = "custom_detect_rules";
 
+/// 访问控制在 settings 表里的 key。与 `reload.rs` 的 `load_setting!("acl", ...)` 对应
+const ACL_SETTING: &str = "acl";
+
 async fn list_detect_rules(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     if !authorized(&ctx, &headers) {
         return unauthorized();
@@ -2792,7 +3837,8 @@ async fn upsert_detect_rule(
     rule.name = rule.name.trim().to_string();
     rule.pattern = rule.pattern.trim().to_string();
     if rule.id.is_empty() {
-        rule.id = format!("local-{}", homewaf_acl::now_unix());
+        // 秒级时间戳同秒撞车会互相覆盖，用 gen_unique_id 的三重打散保证唯一
+        rule.id = gen_unique_id("local");
     }
     // 统一加 local- 前缀：避免和内置规则/订阅规则的 id 撞车（撞了整次重载会失败）
     if !rule.id.starts_with("local-") {
@@ -2971,12 +4017,9 @@ async fn upsert_rule(
     rule.id = rule.id.trim().to_string();
     rule.name = rule.name.trim().to_string();
     if rule.id.is_empty() {
-        // 秒级时间戳会撞车：同一秒内建两条规则会互相覆盖，用纳秒保证唯一
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
-        rule.id = format!("rule-{:x}{:03x}", homewaf_acl::now_unix(), nanos % 4096);
+        // 秒级时间戳同秒撞车会互相覆盖，纳秒也只取 subsec 仍可能撞；
+        // gen_unique_id 用纳秒+随机+原子计数，单进程内绝不重复
+        rule.id = gen_unique_id("rule");
     }
     if rule.id.chars().count() > 64
         || !rule
@@ -3111,7 +4154,13 @@ pub fn migrate_legacy_acl(store: &Store) -> Result<(), String> {
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| format!("IP 规则 {}", row.cidr)),
             enabled: true,
-            action: if row.action == "allow" { 0 } else { 1 },
+            // 4 = 硬封（本项目对雷池编码的扩展），迁移时必须保留这一档，
+            // 否则「硬封」会被降级成普通拦截，白名单又能推翻它
+            action: match row.action.as_str() {
+                "allow" => 0,
+                "block" => 4,
+                _ => 1,
+            },
             // 迁移来的规则最老，序号排最后；列表里一眼能看出是历史规则
             match_mode: homewaf_config::MatchMode::Any,
             seq: 0,
@@ -3310,6 +4359,32 @@ async fn list_events(
             "offset": filter.offset,
         }))
         .into_response(),
+        Err(e) => internal(e).into_response(),
+    }
+}
+
+/// 按 id 取单条完整事件（含请求头快照 + geo）。事件列表为省流量不返回 headers，
+/// 点进详情时才按需拉这一条。
+async fn get_event(State(ctx): State<Ctx>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    match ctx.store.get_event_by_id(id) {
+        Ok(Some(e)) => {
+            // events_with_geo 会用 headers 提上游 geo 后把它剔除；详情要保留 headers，补回去。
+            let mut value = events_with_geo(&ctx, vec![e.clone()])
+                .into_iter()
+                .next()
+                .unwrap_or(serde_json::Value::Null);
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "headers".to_string(),
+                    serde_json::to_value(&e.headers).unwrap_or(serde_json::Value::Null),
+                );
+            }
+            Json(value).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "事件不存在").into_response(),
         Err(e) => internal(e).into_response(),
     }
 }
@@ -3787,6 +4862,89 @@ async fn put_setting(
                 "回滚失败，请手动检查数据库"
             };
             (StatusCode::BAD_REQUEST, format!("配置不合法，{hint}：{e}")).into_response()
+        }
+    }
+}
+
+/// 读取 ACL 默认策略。
+async fn get_acl_mode(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    match ctx
+        .store
+        .get_setting::<homewaf_config::AclConfig>(ACL_SETTING)
+    {
+        Ok(Some(acl)) => Json(serde_json::json!({"mode": acl.mode})).into_response(),
+        Ok(None) => Json(serde_json::json!({
+            "mode": homewaf_config::AclConfig::default().mode
+        }))
+        .into_response(),
+        Err(e) => internal(e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AclModeInput {
+    mode: homewaf_config::AclMode,
+}
+
+/// 切换 ACL 默认策略。
+///
+/// 单独给一个接口，而不是让前端重写整份 `acl` 设置：整份 JSON 里还有
+/// 自动封禁、内网网段、外部名单等字段，前端漏传一个就等于悄悄改配置。
+async fn set_acl_mode(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(input): Json<AclModeInput>,
+) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+
+    let mut acl: homewaf_config::AclConfig = match ctx.store.get_setting(ACL_SETTING) {
+        Ok(Some(v)) => v,
+        Ok(None) => Default::default(),
+        Err(e) => return internal(e).into_response(),
+    };
+    if acl.mode == input.mode {
+        return Json(serde_json::json!({"ok": true, "mode": acl.mode})).into_response();
+    }
+
+    // 切到白名单模式前必须至少有放行来源，否则一次点击就把整站关掉，
+    // 而用户此时多半还没写白名单。
+    if input.mode == homewaf_config::AclMode::Whitelist {
+        let has_allow = acl
+            .rules
+            .iter()
+            .any(|r| r.action == homewaf_config::AclRuleAction::Allow)
+            || acl
+                .rule_files
+                .iter()
+                .any(|f| f.enabled && f.action == homewaf_config::AclRuleAction::Allow)
+            || acl.private_network.action == homewaf_config::PrivateNetworkAction::Allow;
+        if !has_allow {
+            return (
+                StatusCode::BAD_REQUEST,
+                "还没有任何白名单来源：先加白名单规则，或保留 private_network.action=allow",
+            )
+                .into_response();
+        }
+    }
+
+    let old = acl.clone();
+    acl.mode = input.mode;
+    let now = homewaf_acl::now_unix();
+    if let Err(e) = ctx.store.set_setting(ACL_SETTING, &acl, now) {
+        return internal(e).into_response();
+    }
+
+    match reload_state(&ctx) {
+        Ok(()) => Json(serde_json::json!({"ok": true, "mode": acl.mode})).into_response(),
+        Err(e) => {
+            // 重载失败（例如外部名单文件读不到）就回滚，别把库留在坏状态
+            let _ = ctx.store.set_setting(ACL_SETTING, &old, now);
+            (StatusCode::BAD_REQUEST, format!("切换失败，已回滚：{e}")).into_response()
         }
     }
 }
@@ -4431,10 +5589,12 @@ async fn refresh_feed(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
     Path(name): Path<String>,
+    Query(q): Query<RefreshQuery>,
 ) -> Response {
     if !authorized(&ctx, &headers) {
         return unauthorized();
     }
+    let force = q.force;
 
     let interval = ctx.store.list_ip_groups().ok().and_then(|rows| {
         rows.iter()
@@ -4444,13 +5604,23 @@ async fn refresh_feed(
     });
     let last = ctx.store.feed_state_updated_at(&name).ok().flatten();
     let now = homewaf_acl::now_unix();
-    let not_due = match (interval, last) {
-        (Some(interval), Some(last)) => now.saturating_sub(last) < interval,
-        _ => false,
-    };
+    // 强制更新无视检查间隔；普通刷新仍受 interval 节流（用本地快照，不重复联网）
+    let not_due = !force
+        && match (interval, last) {
+            (Some(interval), Some(last)) => now.saturating_sub(last) < interval,
+            _ => false,
+        };
 
-    match reload_state(&ctx) {
-        Ok(()) => {
+    // force 时对该订阅跳过变更幅度软护栏；重载是重活，放 blocking 线程
+    let feed_name = if force { Some(name.clone()) } else { None };
+    let ctx2 = ctx.clone();
+    let reload = tokio::task::spawn_blocking(move || {
+        reload_state_sync_feed(&ctx2, force, feed_name.as_deref())
+    })
+    .await;
+
+    match reload {
+        Ok(Ok(())) => {
             let snapshot = ctx.shared.load_full();
             if let Some((_, err)) = snapshot.feed_failures.iter().find(|(n, _)| n == &name) {
                 return Json(serde_json::json!({
@@ -4469,7 +5639,12 @@ async fn refresh_feed(
             }
             Json(serde_json::json!({"ok": true})).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("重载任务异常：{e}"),
+        )
+            .into_response(),
     }
 }
 
@@ -4978,15 +6153,36 @@ async fn refresh_subscription(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
     Path((kind, name)): Path<(String, String)>,
+    Query(q): Query<RefreshQuery>,
 ) -> Response {
     if !authorized(&ctx, &headers) {
         return unauthorized();
     }
     match parse_kind(&kind) {
-        Some(KIND_IP_LIST) => refresh_feed(State(ctx), headers, Path(name)).await,
+        Some(KIND_IP_LIST) => refresh_feed(State(ctx), headers, Path(name), Query(q)).await,
         Some(KIND_RULE_PACK) => refresh_rule_feed(State(ctx), headers, Path(name)).await,
         _ => (StatusCode::BAD_REQUEST, format!("未知订阅类型 `{kind}`")).into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct RefreshQuery {
+    /// 强制更新：IP 组订阅无视检查间隔立即联网，并跳过变更幅度软护栏。
+    /// 宽松解析：接受 true/false/1/0/yes/no，避免前端或手调 API 传 `1` 时反序列化失败。
+    #[serde(default, deserialize_with = "loose_bool")]
+    force: bool,
+}
+
+/// 宽松 bool 解析：`true/1/yes/on`（不分大小写）为真，其余为假。
+fn loose_bool<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(d)?;
+    Ok(matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    ))
 }
 
 /// 定期检查订阅是否需要更新。到点后重建运行时状态，`load_rule_feeds`
@@ -5834,15 +7030,139 @@ async fn reload(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     }
 }
 
-/// 从数据库重建运行时状态并原子替换。
+/// 热重载的唯一对外入口。
 ///
-/// 这是 DB 模式下的"热重载"：没有文件可监视，只能由写操作显式触发。
+/// 语义从"同步全量重建"改成"写库后立即返回，重载防抖后台执行"：
+/// - 调用方（保存接口）先落库，再调这里；这里不再阻塞在昂贵的全量重建上。
+/// - 防抖窗口内（`RELOAD_DEBOUNCE`）的多次调用合并为一次后台重载，连续保存不再卡。
+/// - 后台任务拿不到 `AdminState` 引用（它是按请求借来的），所以重建所需的
+///   `store`/`shared`/`bans`/`allow_regex` 被克隆进任务里，任务自包含、可安全脱离请求生命周期。
+/// - 后台重建失败只记日志、不回滚调用方的写库结果——保存接口已经把数据落库并返回了，
+///   运行态最多延迟到下一次成功重载才追平，绝不能用一次失败把已提交的写操作报错成"失败"。
 fn reload_state(ctx: &AdminState) -> Result<(), String> {
-    reload_state_with(ctx, false)
+    let sched = reload_scheduler();
+    sched
+        .force
+        .fetch_or(false, std::sync::atomic::Ordering::Relaxed);
+
+    // 已在跑后台重载：只置 pending + 合并 force，由在跑任务的收尾补跑，立即返回。
+    if sched.running.load(std::sync::atomic::Ordering::Relaxed) {
+        sched
+            .pending
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+
+    // 已有一个未到期的防抖计时：点亮它让它立即触发，立即返回。
+    let mut timer = sched
+        .timer
+        .lock()
+        .map_err(|_| "重载调度器锁中毒".to_string())?;
+    if let Some(tx) = timer.take() {
+        let _ = tx.send(());
+        return Ok(());
+    }
+
+    // 第一个进窗口的调用：起一个防抖 + 后台执行的重载任务。
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    *timer = Some(tx);
+    drop(timer);
+
+    let store = ctx.store.clone();
+    let shared = ctx.shared.clone();
+    let bans = ctx.bans.clone();
+    let allow_regex = ctx.allow_regex;
+    tokio::spawn(async move {
+        // 防抖窗口：等一小段时间，把窗口内的连续保存合并成一次重载。
+        // 期间又有保存进来会点亮 `tx` 提前结束等待；窗口静默后才真正开跑。
+        let _ = tokio::time::timeout(RELOAD_DEBOUNCE, rx).await;
+        run_debounced_reload(store, shared, bans, allow_regex).await;
+    });
+    Ok(())
 }
 
-/// `force` 为 true 时忽略检查间隔与更新窗口，立即拉取全部规则包。
+/// 防抖窗口到期后真正跑重载：串行 + 收尾补跑，直到没有新的变更进来。
+async fn run_debounced_reload(
+    store: Arc<Store>,
+    shared: SharedState,
+    bans: Arc<BanTable>,
+    allow_regex: bool,
+) {
+    let sched = reload_scheduler();
+    // 拿锁串行化后台重载，和请求路径里的 quick 重载互不嵌套，避免死锁。
+    let _guard = sched.mutex.lock().await;
+    sched
+        .running
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    sched
+        .pending
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+
+    loop {
+        let force = sched
+            .force
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
+        let ctx = AdminState {
+            store: store.clone(),
+            shared: shared.clone(),
+            bans: bans.clone(),
+            allow_regex,
+            geoip: Arc::new(geoip::GeoIp::new()),
+            metrics: Arc::new(TrafficMetrics::new()),
+            sessions: Default::default(),
+            login_failures: Default::default(),
+            totp_last: Default::default(),
+            log_dir: std::env::temp_dir(),
+            data_dir: std::env::temp_dir(),
+            started_at: homewaf_acl::now_unix(),
+            listen: Vec::new(),
+            tls_listen: Vec::new(),
+            admin_addr: String::new(),
+        };
+        // 全量重建是重活（拉规则包 + 重建引擎 + 全库读取），放进 blocking 线程，
+        // 别占着 async worker 卡别的请求。
+        let res = tokio::task::spawn_blocking(move || reload_state_sync(&ctx, force)).await;
+        match res {
+            Ok(Ok(())) => tracing::info!("配置已重载（防抖后台）"),
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "后台热重载失败，运行态未更新，将在下一次保存时重试")
+            }
+            Err(e) => tracing::error!(error = %e, "后台热重载任务 panic"),
+        }
+
+        if !sched
+            .pending
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            break;
+        }
+        tracing::debug!("重载期间又有变更，补跑一次");
+    }
+
+    sched
+        .running
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 立即同步重建（不走防抖）。手动"立即刷新"、以及需要当场确认生效的场景用；
+/// 普通保存接口走 [`reload_state`] 的防抖后台路径，不在请求线程里跑这个重活。
 fn reload_state_with(ctx: &AdminState, force_rule_feeds: bool) -> Result<(), String> {
+    reload_state_sync(ctx, force_rule_feeds)
+}
+
+/// 纯同步的全量重建：迁移 → 读库 → 校验 → 替换共享状态。可安全放进 blocking 线程。
+///
+/// `force` 为 true 时忽略检查间隔与更新窗口，立即拉取全部规则包。
+fn reload_state_sync(ctx: &AdminState, force_rule_feeds: bool) -> Result<(), String> {
+    reload_state_sync_feed(ctx, force_rule_feeds, None)
+}
+
+/// 同上，`force_feed_name` 命中某个 IP 组订阅时对其强制更新（跳过变更幅度软护栏）。
+fn reload_state_sync_feed(
+    ctx: &AdminState,
+    force_rule_feeds: bool,
+    force_feed_name: Option<&str>,
+) -> Result<(), String> {
     // 迁移放在重载之前：雷池同步会写 acl_rules，这里顺手转成条件规则，
     // 保证访问控制页面看到的是同一套模型。迁移是幂等的，没有历史行时零成本。
     if let Err(e) = migrate_legacy_acl(&ctx.store) {
@@ -5852,8 +7172,12 @@ fn reload_state_with(ctx: &AdminState, force_rule_feeds: bool) -> Result<(), Str
         tracing::warn!(error = %e, "补规则序号失败，本次跳过");
     }
 
-    let mut new_state: RuntimeState =
-        homewaf_proxy::load_state_from_db_with(&ctx.store, ctx.allow_regex, force_rule_feeds)?;
+    let mut new_state: RuntimeState = homewaf_proxy::load_state_from_db_force_feed(
+        &ctx.store,
+        ctx.allow_regex,
+        force_rule_feeds,
+        force_feed_name,
+    )?;
 
     // CC 计数属于运行时状态，不能因为改了一条 ACL 就被清零
     new_state.limiter = ctx.shared.load().limiter.clone();
@@ -5951,6 +7275,7 @@ mod tests {
                 max_conns: 128,
                 tls: None,
             }],
+            domain_upstreams: Vec::new(),
             routes: vec![],
             tls: TlsModeConfig::default(),
             policy: Default::default(),
@@ -5969,6 +7294,391 @@ mod tests {
             features: Default::default(),
             tamper: Default::default(),
         }
+    }
+
+    // ============================================================
+    // 域名转发聚合
+    // ============================================================
+
+    fn vhost_app(id: &str, domain: &str, ports: Vec<u16>) -> Application {
+        let mut a = app(id, domain);
+        a.listen_ports = ports;
+        a
+    }
+
+    #[test]
+    fn vhost_groups_multiple_domains_under_one_port() {
+        let mut a = vhost_app("nas", "nas.home.lan", vec![80, 443]);
+        a.domains.aliases = vec!["photo.home.lan".to_string()];
+        let b = vhost_app("api", "api.home.lan", vec![80, 443]);
+        let mut c = vhost_app("dev", "dev.home.lan", vec![]);
+        c.domains.aliases = vec!["*.dev.home.lan".to_string()];
+
+        let http = BTreeSet::from([80u16]);
+        let tls = BTreeSet::from([443u16]);
+        let data = build_vhost_data(
+            &[a, b, c],
+            &[],
+            &http,
+            &tls,
+            true,
+            &["0.0.0.0:80".to_string()],
+            &["0.0.0.0:443".to_string()],
+        );
+
+        assert_eq!(data.summary.enabled_apps, 3);
+        assert_eq!(data.summary.domains, 5);
+        assert_eq!(data.summary.shared_ports, 2, "80/443 各被多个域名共用");
+        // 静态端口展开「任意端口」应用的 2 个域名：3 个显式 + 2 个跟随 = 5
+        assert_eq!(data.summary.max_domains_per_port, 5);
+        assert!(data.summary.has_sni);
+
+        let p80 = data.groups.iter().find(|g| g.port == "80").unwrap();
+        assert_eq!(p80.kind, "静态 HTTP");
+        assert_eq!(p80.domains.len(), 5);
+        assert_eq!(p80.reachable_any, 2);
+        assert!(p80.expanded_any);
+        let hosts: Vec<&str> = p80.domains.iter().map(|e| e.host.as_str()).collect();
+        assert!(hosts.contains(&"nas.home.lan"));
+        assert!(hosts.contains(&"photo.home.lan"));
+        assert!(hosts.contains(&"api.home.lan"));
+        assert!(hosts.contains(&"dev.home.lan"));
+
+        let p443 = data.groups.iter().find(|g| g.port == "443").unwrap();
+        assert_eq!(p443.protocol, "https");
+        assert_eq!(p443.domains.len(), 5);
+        assert!(
+            p443.domains.iter().any(|e| e.cert_state == "none"),
+            "空证书库应标缺证书"
+        );
+
+        // 有静态端口时不再单列「任意端口」组：那批域名已经展开进 :80/:443，
+        // 再列一遍会让同一域名在页面上出现两次
+        assert!(
+            !data.groups.iter().any(|g| g.port == "any"),
+            "有静态端口时不应重复列出任意端口组"
+        );
+        assert!(
+            p80.domains.iter().any(|e| e.host_kind == "通配子域"),
+            "别名里的 *.dev.home.lan 应标成通配子域"
+        );
+    }
+
+    #[test]
+    fn vhost_any_group_only_without_static_ports() {
+        // 没有任何静态监听端口时，「任意端口」应用仍要能看见，否则页面一片空白
+        let mut a = vhost_app("dev", "dev.home.lan", vec![]);
+        a.domains.aliases = vec!["*.dev.home.lan".into()];
+        let data = build_vhost_data(
+            &[a],
+            &[],
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+            &[],
+            &[],
+        );
+        assert_eq!(data.groups.len(), 1);
+        assert_eq!(data.groups[0].port, "any");
+        assert_eq!(data.groups[0].domains.len(), 2);
+    }
+
+    #[test]
+    fn vhost_flags_mixed_tls_on_dynamic_port_only() {
+        let mut a = vhost_app("secure", "a.home.lan", vec![5667]);
+        a.tls.mode = homewaf_config::TlsMode::Auto;
+        let mut b = vhost_app("plain", "b.home.lan", vec![5667]);
+        b.tls.mode = homewaf_config::TlsMode::Off;
+        let data = build_vhost_data(
+            &[a, b],
+            &[],
+            &BTreeSet::from([80u16]),
+            &BTreeSet::new(),
+            false,
+            &[],
+            &[],
+        );
+        let dynamic = data.groups.iter().find(|g| g.port == "5667").unwrap();
+        assert_eq!(dynamic.kind, "动态端口");
+        assert_eq!(dynamic.protocol, "混合");
+        assert!(dynamic.tls_warning.is_some());
+
+        // 静态 80 上即使混用也不提示：监听器由启动参数决定，不按应用推导
+        let mut a2 = vhost_app("secure", "a.home.lan", vec![80]);
+        a2.tls.mode = homewaf_config::TlsMode::Auto;
+        let mut b2 = vhost_app("plain", "b.home.lan", vec![80]);
+        b2.tls.mode = homewaf_config::TlsMode::Off;
+        let data2 = build_vhost_data(
+            &[a2, b2],
+            &[],
+            &BTreeSet::from([80u16]),
+            &BTreeSet::new(),
+            false,
+            &[],
+            &[],
+        );
+        let static_group = data2.groups.iter().find(|g| g.port == "80").unwrap();
+        assert_eq!(static_group.kind, "静态 HTTP");
+        assert_eq!(
+            static_group.protocol, "http",
+            "静态 HTTP 端口的协议由监听集合决定"
+        );
+        assert!(static_group.tls_warning.is_none());
+    }
+
+    #[test]
+    fn validate_app_rejects_broken_ip_upstream() {
+        // 控制台保存时直接拦住 10.0.0.0.4 这种笔误，而不是等线上 503 再查
+        let ctx = state();
+        let mut app = app("api", "apiproxy.niao.fun");
+        app.domain_upstreams = vec![homewaf_config::DomainUpstream {
+            domains: vec!["apiproxy.niao.fun".into()],
+            upstreams: vec![Upstream {
+                addr: "10.0.0.0.4".into(),
+                port: Some(3065),
+                scheme: Scheme::Http,
+                weight: 1,
+                backup: false,
+                max_conns: 128,
+                tls: None,
+            }],
+        }];
+        let err = validate_app(&ctx, &app).unwrap_err();
+        assert!(err.contains("看起来像 IP"), "{err}");
+
+        // 改成合法地址后通过
+        app.domain_upstreams[0].upstreams[0].addr = "10.0.0.14".into();
+        assert!(validate_app(&ctx, &app).is_ok());
+    }
+
+    #[test]
+    fn validate_app_rejects_domain_upstream_for_foreign_domain() {
+        // 控制台保存路径：域名级上游里写了不属于本应用的域名，必须在保存时拦住，
+        // 否则用户看到"保存成功"但那条规则永远不生效。
+        let ctx = state();
+
+        let mut a = app("api", "apiproxy.niao.fun");
+        a.domain_upstreams = vec![homewaf_config::DomainUpstream {
+            domains: vec!["other.niao.fun".into()],
+            upstreams: vec![Upstream {
+                addr: "10.0.0.14".into(),
+                port: Some(7862),
+                scheme: Scheme::Http,
+                weight: 1,
+                backup: false,
+                max_conns: 128,
+                tls: None,
+            }],
+        }];
+        let err = validate_app(&ctx, &a).unwrap_err();
+        assert!(err.contains("不在该应用"), "{err}");
+
+        // 域名加进别名后就合法
+        a.domains.aliases = vec!["other.niao.fun".into()];
+        assert!(validate_app(&ctx, &a).is_ok(), "加进别名后应通过校验");
+    }
+
+    #[test]
+    fn validate_app_rejects_duplicate_domain_upstream() {
+        let ctx = state();
+        let mut a = app("api", "apiproxy.niao.fun");
+        a.domains.aliases = vec!["apiproxy2.niao.fun".into()];
+        let up = Upstream {
+            addr: "10.0.0.14".into(),
+            port: Some(7862),
+            scheme: Scheme::Http,
+            weight: 1,
+            backup: false,
+            max_conns: 128,
+            tls: None,
+        };
+        a.domain_upstreams = vec![
+            homewaf_config::DomainUpstream {
+                domains: vec!["apiproxy.niao.fun".into()],
+                upstreams: vec![up.clone()],
+            },
+            homewaf_config::DomainUpstream {
+                domains: vec!["apiproxy.niao.fun".into()],
+                upstreams: vec![up],
+            },
+        ];
+        let err = validate_app(&ctx, &a).unwrap_err();
+        assert!(err.contains("重复"), "{err}");
+    }
+
+    #[test]
+    fn app_id_from_host_is_valid() {
+        // 应用 id 的校验规则只允许小写字母、数字、横线
+        assert_eq!(app_id_from_host("apiproxy.niao.fun"), "apiproxy-niao-fun");
+        assert_eq!(app_id_from_host("API.Example.COM"), "api-example-com");
+        assert_eq!(app_id_from_host("a..b"), "a-b");
+        assert_eq!(app_id_from_host("___"), "site");
+        for host in ["apiproxy.niao.fun", "x.y", "a-b.c_d"] {
+            let id = app_id_from_host(host);
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "{host} → {id} 含非法字符"
+            );
+            assert!(
+                !id.starts_with('-') && !id.ends_with('-'),
+                "{id} 首尾有横线"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_upstream_spec_variants() {
+        let u = parse_upstream_spec("10.0.0.14:7863").unwrap();
+        assert_eq!(u.addr, "10.0.0.14");
+        assert_eq!(u.port, Some(7863));
+        assert_eq!(u.scheme, homewaf_config::Scheme::Http);
+
+        let u = parse_upstream_spec("https://api.example.com").unwrap();
+        assert_eq!(u.addr, "api.example.com");
+        assert_eq!(u.port, None);
+        assert_eq!(u.scheme, homewaf_config::Scheme::Https);
+
+        let u = parse_upstream_spec("http://[::1]:8080").unwrap();
+        assert_eq!(u.addr, "::1");
+        assert_eq!(u.port, Some(8080));
+
+        // 无端口、无 scheme：交给下游按协议默认端口处理
+        let u = parse_upstream_spec("nas.lan").unwrap();
+        assert_eq!(u.addr, "nas.lan");
+        assert_eq!(u.port, None);
+
+        assert!(parse_upstream_spec("   ").is_none());
+        assert!(parse_upstream_spec("ftp://x:1").is_none());
+    }
+
+    #[test]
+    fn vhost_entry_shows_dedicated_domain_upstream() {
+        // 同端口多域名各去各的源站：控制台必须显示各自的源站并标「专属源站」，
+        // 否则用户会以为两个域名都走同一个默认上游。
+        let mut a = vhost_app("api", "apiproxy.niao.fun", vec![65352]);
+        a.domains.aliases = vec!["apiproxy2.niao.fun".into(), "apiproxy3.niao.fun".into()];
+        a.upstreams = vec![Upstream {
+            addr: "http://10.0.0.14:7863".into(),
+            port: None,
+            scheme: Scheme::Http,
+            weight: 1,
+            backup: false,
+            max_conns: 128,
+            tls: None,
+        }];
+        a.domain_upstreams = vec![
+            homewaf_config::DomainUpstream {
+                domains: vec!["apiproxy.niao.fun".into()],
+                upstreams: vec![Upstream {
+                    addr: "http://10.0.0.14:7863".into(),
+                    port: None,
+                    scheme: Scheme::Http,
+                    weight: 1,
+                    backup: false,
+                    max_conns: 128,
+                    tls: None,
+                }],
+            },
+            homewaf_config::DomainUpstream {
+                domains: vec!["apiproxy2.niao.fun".into()],
+                upstreams: vec![Upstream {
+                    addr: "http://10.0.0.14:7862".into(),
+                    port: None,
+                    scheme: Scheme::Http,
+                    weight: 1,
+                    backup: false,
+                    max_conns: 128,
+                    tls: None,
+                }],
+            },
+        ];
+
+        let data = build_vhost_data(
+            &[a],
+            &[],
+            &BTreeSet::from([65352u16]),
+            &BTreeSet::new(),
+            false,
+            &["0.0.0.0:65352".to_string()],
+            &[],
+        );
+        let group = data.groups.iter().find(|g| g.port == "65352").unwrap();
+        assert_eq!(group.domains.len(), 3, "一个端口三个域名");
+
+        let find = |h: &str| group.domains.iter().find(|e| e.host == h).unwrap();
+        assert_eq!(find("apiproxy.niao.fun").upstream, "http://10.0.0.14:7863");
+        assert!(find("apiproxy.niao.fun").dedicated_upstream);
+        assert_eq!(find("apiproxy2.niao.fun").upstream, "http://10.0.0.14:7862");
+        assert!(find("apiproxy2.niao.fun").dedicated_upstream);
+        // 没配域名级上游的别名走应用默认
+        assert_eq!(find("apiproxy3.niao.fun").upstream, "http://10.0.0.14:7863");
+        assert!(!find("apiproxy3.niao.fun").dedicated_upstream);
+    }
+
+    #[test]
+    fn vhost_static_http_port_stays_http_with_auto_apps() {
+        // 生产形态：80 是静态 HTTP 监听，应用 tls.mode=auto 只表示「证书按域名自动匹配」，
+        // 不代表 :80 跑 TLS。协议判定必须看静态监听端口，不能只看应用的 tls.mode。
+        let app = vhost_app("nas", "nas.home.lan", vec![80]);
+        let data = build_vhost_data(
+            &[app],
+            &[],
+            &BTreeSet::from([80u16]),
+            &BTreeSet::new(),
+            false,
+            &["0.0.0.0:80".to_string()],
+            &[],
+        );
+        let group = data.groups.iter().find(|g| g.port == "80").unwrap();
+        assert_eq!(group.protocol, "http");
+        assert_eq!(group.domains[0].tls_mode, "自动(按域名)");
+    }
+
+    #[test]
+    fn vhost_cert_matches_exact_wildcard_then_default() {
+        use homewaf_store::CertificateRow;
+        let exact = CertificateRow {
+            id: 1,
+            name: "exact-cert".into(),
+            cert_pem: String::new(),
+            key_pem: "key".into(),
+            domains: "a.home.lan".into(),
+            not_before: 0,
+            not_after: 0,
+            is_default: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let wildcard = CertificateRow {
+            id: 2,
+            name: "wild-cert".into(),
+            cert_pem: String::new(),
+            key_pem: "key".into(),
+            domains: "*.dev.home.lan".into(),
+            not_before: 0,
+            not_after: 0,
+            is_default: false,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let fallback = CertificateRow {
+            id: 3,
+            name: "default-cert".into(),
+            cert_pem: String::new(),
+            key_pem: "key".into(),
+            domains: String::new(),
+            not_before: 0,
+            not_after: 0,
+            is_default: true,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let certs = vec![exact, wildcard, fallback];
+        assert_eq!(cert_for_domain("a.home.lan", &certs).1, "exact");
+        assert_eq!(cert_for_domain("x.dev.home.lan", &certs).1, "wildcard");
+        assert_eq!(cert_for_domain("x.y.dev.home.lan", &certs).1, "default");
+        assert_eq!(cert_for_domain("other.lan", &certs).1, "default");
     }
 
     // ============================================================
@@ -5999,10 +7709,19 @@ mod tests {
         assert_eq!(addr_port("nonsense"), None);
     }
 
+    /// 其他应用声明的端口：port → [(应用 id, 是否 HTTPS)]。
+    fn shared(
+        port: u16,
+        id: &str,
+        tls: bool,
+    ) -> std::collections::HashMap<u16, Vec<(String, bool)>> {
+        std::collections::HashMap::from([(port, vec![(id.to_string(), tls)])])
+    }
+
     #[test]
     fn default_ports_are_shared_and_not_conflicting() {
         let reserved: std::collections::HashSet<u16> = [80u16, 443].into_iter().collect();
-        let other = std::collections::HashMap::from([(80u16, "lei-1".to_string())]);
+        let other = shared(80, "lei-1", true);
         let os: std::collections::HashSet<u16> = [80u16, 443].into_iter().collect();
         assert!(check_listen_ports(
             &[80, 443],
@@ -6010,14 +7729,45 @@ mod tests {
             Some(9443),
             &other,
             &Default::default(),
-            &os
+            &os,
+            false, // 静态端口不走动态监听器，TLS 模式不同也不算冲突
         )
         .is_ok());
     }
 
     #[test]
-    fn port_owned_by_other_app_is_rejected() {
-        let other = std::collections::HashMap::from([(5667u16, "lei-1".to_string())]);
+    fn same_dynamic_port_shared_by_same_tls_mode_is_allowed() {
+        // 同端口多域名的核心用例：两个应用都走 HTTPS，按 SNI/Host 分流。
+        // 该端口已被本 WAF 的动态监听器占用，os_ports 里也会有，不能误判成外部进程。
+        let other = shared(5667, "site-a", true);
+        let os: std::collections::HashSet<u16> = [5667].into_iter().collect();
+        assert!(check_listen_ports(
+            &[5667],
+            &Default::default(),
+            None,
+            &other,
+            &Default::default(),
+            &os,
+            true,
+        )
+        .is_ok());
+        // 纯 HTTP 共端口同样合法
+        let other = shared(5667, "site-a", false);
+        assert!(check_listen_ports(
+            &[5667],
+            &Default::default(),
+            None,
+            &other,
+            &Default::default(),
+            &os,
+            false,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn mixed_tls_mode_on_same_dynamic_port_is_rejected() {
+        let other = shared(5667, "lei-1", true);
         let err = check_listen_ports(
             &[5667],
             &Default::default(),
@@ -6025,9 +7775,11 @@ mod tests {
             &other,
             &Default::default(),
             &Default::default(),
+            false,
         )
         .unwrap_err();
         assert!(err.contains("lei-1"), "应提示占用者：{err}");
+        assert!(err.contains("TLS"), "应说明按端口整体绑定 TLS：{err}");
     }
 
     #[test]
@@ -6040,6 +7792,7 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &os,
+            true,
         )
         .unwrap_err();
         assert!(err.contains("系统其他进程"), "应提示系统占用：{err}");
@@ -6056,7 +7809,8 @@ mod tests {
             None,
             &Default::default(),
             &own,
-            &os
+            &os,
+            true,
         )
         .is_ok());
     }
@@ -6070,6 +7824,7 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &Default::default(),
+            true,
         )
         .unwrap_err();
         assert!(err.contains("管理面"), "{err}");
@@ -6573,6 +8328,36 @@ mod tests {
     // ============================================================
     // 历史规则迁移
     // ============================================================
+
+    #[test]
+    fn legacy_block_rules_keep_hard_block_after_migration() {
+        use homewaf_store::AclRuleRow;
+
+        let store = homewaf_store::Store::open_memory().unwrap();
+        store
+            .upsert_acl_rule(
+                &AclRuleRow {
+                    id: "ui-block".into(),
+                    cidr: "203.0.113.0/24".into(),
+                    action: "block".into(),
+                    scope: None,
+                    expires_at: None,
+                    note: Some("失陷主机".into()),
+                },
+                0,
+            )
+            .unwrap();
+
+        migrate_legacy_acl(&store).unwrap();
+
+        let rules: Vec<homewaf_config::CustomRule> =
+            store.get_setting("custom_rules").unwrap().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0].action, 4,
+            "block 必须映射成 4（硬封），不能降级成 1"
+        );
+    }
 
     #[test]
     fn legacy_acl_rules_are_migrated_to_conditions() {

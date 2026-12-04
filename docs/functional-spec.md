@@ -207,8 +207,8 @@ applications:
 5. 非法 Host（含 `/`、空格、控制字符）→ 直接 400，不进入匹配
 
 **未匹配任何应用**：
-- 默认行为：返回 `444`（直接关闭连接，不返回任何内容，不泄露指纹）
-- 可配 `default_application` 指定兜底应用（用于统一展示"未配置"页面）
+- 当前实现：返回 `403` 并记 ACL 事件「未配置域名 / IP 直接访问」（不只是 404——命中不了应用就没有应用级策略，检测、限流、事件全部不生效）
+- 规格预留：`default_application` 指定兜底应用（用于统一展示"未配置"页面），尚未实现
 
 ### 2.5 应用状态
 
@@ -857,7 +857,7 @@ routes:
 pub struct IpRule {
     pub id: u64,                 // 自增
     pub ip: IpNet,               // 单 IP 或 CIDR，IPv4/IPv6 统一
-    pub action: IpAction,        // Allow | Deny | Challenge | Monitor
+    pub action: IpAction,        // Block | Allow | Deny | Challenge | Monitor
     pub scope: RuleScope,        // Global | Application(app_id) | AppPath(app_id, path)
     pub reason: String,          // 【必须】人类可读原因，用于审计
     pub source: RuleSource,      // Manual | Auto | Feed(name) | Import
@@ -1281,7 +1281,7 @@ server:
 tls:
   min_version: "1.2"
   alpn: ["h2", "http/1.1"]
-  cert: "/etc/homewaf/cert.pem"    # 全局单证书（M0）；多证书 SNI 在 T2
+  cert: "/etc/homewaf/cert.pem"    # 文件模式兜底证书；DB 模式按 SNI 从证书库选证书
   key: "/etc/homewaf/key.pem"
   hsts:
     enabled: true
@@ -1311,7 +1311,8 @@ acl:
     enabled: true
     trigger_score: 50
     durations: ["5m", "30m", "2h", "24h"]
-  rules:                              # 静态规则；白名单永远优先
+  # 静态规则。判定顺序：block（硬封，白名单也救不了）> allow > deny
+  rules:
     - id: allow-monitor
       cidr: 192.168.1.200/32
       action: allow

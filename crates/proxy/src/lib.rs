@@ -1,10 +1,10 @@
 //! HomeWAF 代理层。
 //!
 //! 基于 Pingora 的反向代理，负责：
-//! - 监听与 TLS 终结（TLS 待接入）
-//! - 用 [`homewaf_router::Router`] 决定上游
+//! - 监听与 TLS 终结（按 SNI 从证书库选择证书，支持 HTTP/2）
+//! - 用 [`homewaf_router::Router`] 按 Host/`:authority` 匹配域名、按路径匹配路由并选上游
 //! - 还原真实客户端 IP 并注入转发头
-//! - 请求/响应生命周期钩子（后续接入检测引擎）
+//! - 请求/响应生命周期钩子（ACL、检测、限流、人机验证、统计与日志）
 
 pub mod bot;
 pub mod challenge;
@@ -32,8 +32,8 @@ pub use metrics::{
 pub use policy::{EffectivePolicy, PolicySet};
 pub use realip::{ClientIp, IpSource};
 pub use reload::{
-    load_state, load_state_from_db, load_state_from_db_with, open_store, shared, spawn_watcher,
-    RuntimeState, SharedState, SqliteFeedState,
+    load_state, load_state_from_db, load_state_from_db_force_feed, load_state_from_db_with,
+    open_store, shared, spawn_watcher, RuntimeState, SharedState, SqliteFeedState,
 };
 pub use rulefeed::{
     load_rule_feed_configs, rule_feeds_due, HttpRuleFeedFetcher, NoRuleFeedCache, RuleFeedCache,

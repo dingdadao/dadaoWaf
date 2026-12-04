@@ -157,23 +157,45 @@ pub fn assess(ua: &str) -> BotAssessment {
 
     let lower = ua.to_ascii_lowercase();
 
+    // 顺序很关键：扫描器/无头特征必须先于搜索引擎豁免判断。
+    // 之前"搜索引擎命中即放行"在扫描器之前——UA 拼一个 googlebot 关键字
+    // （如 `sqlmap googlebot`）就能同时豁免 scanner + generic_bot，攻击者零成本绕过。
+    // 规则：
+    //   - 命中扫描器/无头特征 → 不可豁免，直接返回（`sqlmap googlebot` 仍被拦）
+    //   - 命中搜索引擎（且不含扫描器/无头）→ 豁免，清零 generic_bot/automation 分数。
+    //     因为 googlebot/bingbot 等 UA 天然含 "bot"，会命中 generic_bot，属正常误报。
+    let is_scanner_or_headless =
+        SCANNERS.iter().any(|m| lower.contains(m)) || HEADLESS.iter().any(|m| lower.contains(m));
+    if is_scanner_or_headless {
+        if SCANNERS.iter().any(|m| lower.contains(m)) {
+            out.add("scanner_ua", 80);
+        }
+        if HEADLESS.iter().any(|m| lower.contains(m)) {
+            out.add("headless_ua", 55);
+        }
+        if AUTOMATION_CLIENTS.iter().any(|m| lower.contains(m)) {
+            out.add("automation_ua", 35);
+        }
+        if GENERIC_BOT.iter().any(|m| lower.contains(m)) {
+            out.add("generic_bot", 50);
+        }
+        if inconsistent(&lower) {
+            out.add("ua_inconsistent", 40);
+        }
+        return out;
+    }
+
+    // 搜索引擎豁免：不含扫描器/无头特征才走到这，命中即视为干净爬虫，清零放行。
     if SEARCH_ENGINES.iter().any(|m| lower.contains(m)) {
         return out;
     }
 
-    if SCANNERS.iter().any(|m| lower.contains(m)) {
-        out.add("scanner_ua", 80);
-    }
-    if HEADLESS.iter().any(|m| lower.contains(m)) {
-        out.add("headless_ua", 55);
-    }
     if AUTOMATION_CLIENTS.iter().any(|m| lower.contains(m)) {
         out.add("automation_ua", 35);
     }
     if GENERIC_BOT.iter().any(|m| lower.contains(m)) {
         out.add("generic_bot", 50);
     }
-
     if inconsistent(&lower) {
         out.add("ua_inconsistent", 40);
     }

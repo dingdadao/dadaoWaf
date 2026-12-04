@@ -60,6 +60,17 @@ struct Slot {
 
 impl Slot {
     fn new(u: &Upstream) -> Option<Self> {
+        // 像 IP 却不是合法 IP（多一段、超范围）：DNS 解析必然失败，
+        // pingora 的 HttpPeer::new 会 unwrap 直接 panic 掉 worker，
+        // 必须在进池前就剔除。
+        if homewaf_config::looks_like_broken_ip(&u.addr) {
+            tracing::error!(
+                addr = %u.addr,
+                "上游地址看起来像 IP 但格式非法，已跳过（否则连接时会 panic）"
+            );
+            return None;
+        }
+
         // 用 target() 统一解析：addr 里可能写的是完整 URL
         let target = match u.target() {
             Ok(t) => t,
@@ -267,6 +278,34 @@ impl UpstreamSet {
     }
 }
 
+/// 按优先级取某个请求要用的上游集：**路由专属 > 域名专属 > 应用默认**。
+///
+/// 「空池」按回落处理：某条域名规则的上游全部非法/为空时，该域名走应用默认上游，
+/// 而不是直接 503——非法地址在进池时已被剔除并记 error 日志，
+/// 这里再回落到默认，至少保证站点还能服务。
+///
+/// 抽成自由函数是因为 `select` / `select_retry` / `acquire` / `release` /
+/// 健康检查回写都要用同一套寻址逻辑——一旦某处不一致，
+/// 就会出现"挑的是 A 的上游、记的却是 B 的健康度"这类难查的错配。
+fn set_of_in(
+    app: &AppPool,
+    route_index: Option<usize>,
+    domain_index: Option<usize>,
+) -> &UpstreamSet {
+    let route_set = route_index
+        .and_then(|i| app.routes.get(i))
+        .and_then(|o| o.as_ref())
+        .filter(|s| !s.is_empty());
+    if let Some(set) = route_set {
+        return set;
+    }
+    let domain_set = domain_index
+        .and_then(|i| app.domain_upstreams.get(i))
+        .and_then(|o| o.as_ref())
+        .filter(|s| !s.is_empty());
+    domain_set.unwrap_or(&app.default)
+}
+
 /// 整个代理的上游池，按应用与路由组织。
 #[derive(Debug)]
 pub struct UpstreamPool {
@@ -276,6 +315,8 @@ pub struct UpstreamPool {
 #[derive(Debug)]
 struct AppPool {
     default: UpstreamSet,
+    /// 与 `domain_upstreams` 下标对齐；`None` 表示该条规则没写上游
+    domain_upstreams: Vec<Option<UpstreamSet>>,
     /// 与路由下标对齐；`None` 表示该路由用默认上游
     routes: Vec<Option<UpstreamSet>>,
     /// 被动健康检查参数
@@ -292,6 +333,17 @@ impl UpstreamPool {
             .map(|app| {
                 let health = app.health_check.passive.clone().unwrap_or_default();
                 let default = UpstreamSet::new(&app.upstreams, app.lb.algorithm);
+                let domain_upstreams = app
+                    .domain_upstreams
+                    .iter()
+                    .map(|d: &homewaf_config::DomainUpstream| {
+                        if d.upstreams.is_empty() {
+                            None
+                        } else {
+                            Some(UpstreamSet::new(&d.upstreams, app.lb.algorithm))
+                        }
+                    })
+                    .collect();
                 let routes = app
                     .routes
                     .iter()
@@ -303,6 +355,7 @@ impl UpstreamPool {
                     .collect();
                 AppPool {
                     default,
+                    domain_upstreams,
                     routes,
                     health,
                     active: app.health_check.active.clone(),
@@ -313,22 +366,20 @@ impl UpstreamPool {
     }
 
     /// 选一个上游。
+    ///
+    /// 三个层次按优先级取：**路由专属 > 域名专属 > 应用默认**。
+    /// 域名维度让同一应用内不同域名各自回源（一个端口承载多个 API 域名），
+    /// 路由维度用于按路径再细分源站；两者都为空时回到应用默认上游。
     pub fn select(
         &self,
         app_index: usize,
         route_index: Option<usize>,
+        domain_index: Option<usize>,
         client_ip: IpAddr,
         now_ms: u64,
     ) -> Option<Selection> {
         let app = self.apps.get(app_index)?;
-
-        // 路由专属上游优先，没配或为空则回退应用默认
-        let set = route_index
-            .and_then(|i| app.routes.get(i))
-            .and_then(|o| o.as_ref())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&app.default);
-
+        let set = set_of_in(app, route_index, domain_index);
         set.select(client_ip, now_ms, &app.health)
     }
 
@@ -340,16 +391,13 @@ impl UpstreamPool {
         &self,
         app_index: usize,
         route_index: Option<usize>,
+        domain_index: Option<usize>,
         client_ip: IpAddr,
         now_ms: u64,
         tried: &[usize],
     ) -> Option<Selection> {
         let app = self.apps.get(app_index)?;
-        let set = route_index
-            .and_then(|i| app.routes.get(i))
-            .and_then(|o| o.as_ref())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&app.default);
+        let set = set_of_in(app, route_index, domain_index);
 
         // 先排除已试过的；都试过了再退回普通选择，至少再试一次
         set.select_avoiding(client_ip, now_ms, &app.health, tried)
@@ -361,10 +409,11 @@ impl UpstreamPool {
         &self,
         app_index: usize,
         route_index: Option<usize>,
+        domain_index: Option<usize>,
         slot: usize,
         now_ms: u64,
     ) {
-        if let Some(s) = self.set_of(app_index, route_index) {
+        if let Some(s) = self.set_of(app_index, route_index, domain_index) {
             if let Some(sl) = s.slots.get(slot) {
                 sl.mark_failure(now_ms, &self.apps[app_index].health);
             }
@@ -372,8 +421,14 @@ impl UpstreamPool {
     }
 
     /// 标记某次请求成功。
-    pub fn mark_success(&self, app_index: usize, route_index: Option<usize>, slot: usize) {
-        if let Some(s) = self.set_of(app_index, route_index) {
+    pub fn mark_success(
+        &self,
+        app_index: usize,
+        route_index: Option<usize>,
+        domain_index: Option<usize>,
+        slot: usize,
+    ) {
+        if let Some(s) = self.set_of(app_index, route_index, domain_index) {
             if let Some(sl) = s.slots.get(slot) {
                 sl.mark_success(&self.apps[app_index].health);
             }
@@ -381,8 +436,14 @@ impl UpstreamPool {
     }
 
     /// 请求开始：增加活跃连接数。
-    pub fn acquire(&self, app_index: usize, route_index: Option<usize>, slot: usize) {
-        if let Some(s) = self.set_of(app_index, route_index) {
+    pub fn acquire(
+        &self,
+        app_index: usize,
+        route_index: Option<usize>,
+        domain_index: Option<usize>,
+        slot: usize,
+    ) {
+        if let Some(s) = self.set_of(app_index, route_index, domain_index) {
             if let Some(sl) = s.slots.get(slot) {
                 sl.active.fetch_add(1, Ordering::Relaxed);
             }
@@ -390,8 +451,14 @@ impl UpstreamPool {
     }
 
     /// 请求结束：减少活跃连接数。
-    pub fn release(&self, app_index: usize, route_index: Option<usize>, slot: usize) {
-        if let Some(s) = self.set_of(app_index, route_index) {
+    pub fn release(
+        &self,
+        app_index: usize,
+        route_index: Option<usize>,
+        domain_index: Option<usize>,
+        slot: usize,
+    ) {
+        if let Some(s) = self.set_of(app_index, route_index, domain_index) {
             if let Some(sl) = s.slots.get(slot) {
                 // 用 CAS 做 saturating 减法：不用 fetch_update（1.82 可用但已弃用），
                 // 也不用 try_update（需要 1.95，超出 MSRV）
@@ -411,14 +478,14 @@ impl UpstreamPool {
         }
     }
 
-    fn set_of(&self, app_index: usize, route_index: Option<usize>) -> Option<&UpstreamSet> {
+    fn set_of(
+        &self,
+        app_index: usize,
+        route_index: Option<usize>,
+        domain_index: Option<usize>,
+    ) -> Option<&UpstreamSet> {
         let app = self.apps.get(app_index)?;
-        let set = route_index
-            .and_then(|i| app.routes.get(i))
-            .and_then(|o| o.as_ref())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&app.default);
-        Some(set)
+        Some(set_of_in(app, route_index, domain_index))
     }
 
     /// 上游总数（用于启动日志）。
@@ -427,6 +494,11 @@ impl UpstreamPool {
             .iter()
             .map(|a| {
                 a.default.slots.len()
+                    + a.domain_upstreams
+                        .iter()
+                        .flatten()
+                        .map(|s| s.slots.len())
+                        .sum::<usize>()
                     + a.routes
                         .iter()
                         .flatten()
@@ -445,6 +517,9 @@ impl UpstreamPool {
     }
 
     /// 收集需要主动探测的上游。
+    ///
+    /// 默认池和每个路由专属池（route-specific）都要探：select 优先选路由池，
+    /// 路由池里的死节点如果跳过不探，只能靠被动失败累积摘除，主动检查就形同虚设。
     pub fn probe_targets(&self) -> Vec<ProbeTarget> {
         let mut out = Vec::new();
         for (app_index, app) in self.apps.iter().enumerate() {
@@ -452,9 +527,12 @@ impl UpstreamPool {
             if !hc.enabled {
                 continue;
             }
+            // 默认池
             for (slot, s) in app.default.slots.iter().enumerate() {
                 out.push(ProbeTarget {
                     app_index,
+                    route_index: None,
+                    domain_index: None,
                     slot,
                     addr: s.addr.clone(),
                     tls: s.tls,
@@ -464,6 +542,42 @@ impl UpstreamPool {
                     expect_status: hc.expect_status.clone(),
                 });
             }
+            // 域名专属池：每个域名一组上游，死节点同样要能被主动检查摘除
+            for (domain_index, domain_set) in app.domain_upstreams.iter().enumerate() {
+                let Some(set) = domain_set else { continue };
+                for (slot, s) in set.slots.iter().enumerate() {
+                    out.push(ProbeTarget {
+                        app_index,
+                        route_index: None,
+                        domain_index: Some(domain_index),
+                        slot,
+                        addr: s.addr.clone(),
+                        tls: s.tls,
+                        verify: s.verify,
+                        path: hc.path.clone(),
+                        timeout_ms: hc.timeout.0.as_millis() as u64,
+                        expect_status: hc.expect_status.clone(),
+                    });
+                }
+            }
+            // 路由专属池
+            for (route_index, route_set) in app.routes.iter().enumerate() {
+                let Some(set) = route_set else { continue };
+                for (slot, s) in set.slots.iter().enumerate() {
+                    out.push(ProbeTarget {
+                        app_index,
+                        route_index: Some(route_index),
+                        domain_index: None,
+                        slot,
+                        addr: s.addr.clone(),
+                        tls: s.tls,
+                        verify: s.verify,
+                        path: hc.path.clone(),
+                        timeout_ms: hc.timeout.0.as_millis() as u64,
+                        expect_status: hc.expect_status.clone(),
+                    });
+                }
+            }
         }
         out
     }
@@ -472,11 +586,31 @@ impl UpstreamPool {
     ///
     /// 与被动检查共用同一个 `state`：主动探测说健康就恢复，说不健康就下线。
     /// 两者都只是"证据"，最终状态取最近一次结论。
-    pub fn set_active_health(&self, app_index: usize, slot: usize, healthy: bool) {
-        let Some(app) = self.apps.get(app_index) else {
+    /// `route_index` 对应 `probe_targets` 里的来源池，必须一致寻址，否则会写错后端。
+    /// 按探测目标写回健康结果。
+    ///
+    /// `expected_addr` 是探测时快照里的上游地址。写回前用它校验：
+    /// 探测拿到 target 后、写回前若发生热重载改了上游列表（增删/换序），
+    /// 纯按 `(app_index, route_index, slot)` 索引会把健康结论写到错误后端，
+    /// 甚至误摘健康节点。用地址校验，不一致就按地址在池里重新定位，
+    /// 地址已不在池中（真被删了）才放弃——把跨重载错位的风险挡在写回前。
+    pub fn set_active_health(&self, t: &ProbeTarget, healthy: bool) {
+        let Some(set) = self.set_of(t.app_index, t.route_index, t.domain_index) else {
             return;
         };
-        let Some(s) = app.default.slots.get(slot) else {
+        // 先按索引找；命中但地址不符说明重载改过列表，改按地址线性定位
+        let s = match set.slots.get(t.slot) {
+            Some(s) if s.addr == t.addr => s,
+            _ => {
+                let Some(found) = set.slots.iter().find(|s| s.addr == t.addr) else {
+                    // 地址已不在池里（重载删了这个上游），写回无意义
+                    return;
+                };
+                found
+            }
+        };
+        // 阈值是应用级配置（与具体哪个池无关），从 app 上取
+        let Some(app) = self.apps.get(t.app_index) else {
             return;
         };
         // 连续阈值：单次探测抖动（例如负载下的 3s 超时）不应该直接摘除应用
@@ -545,6 +679,12 @@ impl UpstreamPool {
 #[derive(Debug, Clone)]
 pub struct ProbeTarget {
     pub app_index: usize,
+    /// 来源池：None = 应用默认池，Some(i) = 第 i 条路由的专属池。
+    /// 必须与 `UpstreamPool::set_of` 的寻址一致，否则健康结论会写错后端。
+    pub route_index: Option<usize>,
+    /// 来源池：None = 不是域名专属池，Some(i) = 第 i 条域名级上游规则。
+    /// 与 `route_index` 互斥（同一时刻只属于一个池）。
+    pub domain_index: Option<usize>,
     pub slot: usize,
     pub addr: String,
     pub tls: bool,
@@ -556,7 +696,45 @@ pub struct ProbeTarget {
 }
 
 /// 探测单个上游。返回是否健康。
+///
+/// 默认只做 **TCP 端口连通性探测**：绝大多数家用上游只要求"端口通、能建连"即算活着，
+/// 强行发 HTTP 请求反而会因为路径 404 / 返回非 2xx 把健康节点误判下线。
+/// 只有用户显式配置了检查路径（`path` 非空）才升级成 HTTP 探测并按状态码判定。
 pub fn probe(t: &ProbeTarget) -> bool {
+    if t.path.trim().is_empty() {
+        return probe_tcp(t);
+    }
+    probe_http(t)
+}
+
+/// TCP connect 探测：能建连即健康，与上层协议无关（HTTP/HTTPS/gRPC/数据库都适用）。
+fn probe_tcp(t: &ProbeTarget) -> bool {
+    use std::net::TcpStream;
+    let timeout = std::time::Duration::from_millis(t.timeout_ms.max(100));
+    // `addr` 形如 `host:port`。字面 SocketAddr（IP:端口）直接连；
+    // 域名先经 DNS 解析成候选 IP，任一能建连即算健康。
+    match t.addr.parse::<std::net::SocketAddr>() {
+        Ok(sa) => TcpStream::connect_timeout(&sa, timeout).is_ok(),
+        Err(_) => match t.addr.rsplit_once(':') {
+            Some((host, port)) => {
+                let Ok(port) = port.parse::<u16>() else {
+                    return false;
+                };
+                let host = host.trim_matches(|c| c == '[' || c == ']');
+                match std::net::ToSocketAddrs::to_socket_addrs(&(host, port)) {
+                    Ok(mut addrs) => {
+                        addrs.any(|sa| TcpStream::connect_timeout(&sa, timeout).is_ok())
+                    }
+                    Err(_) => false,
+                }
+            }
+            None => false,
+        },
+    }
+}
+
+/// HTTP(S) 探测：只有用户配置了检查路径时才走这条。
+fn probe_http(t: &ProbeTarget) -> bool {
     let scheme = if t.tls { "https" } else { "http" };
     let path = if t.path.starts_with('/') {
         t.path.clone()
@@ -601,6 +779,18 @@ fn healthy_status(code: u16, expect: &[u16]) -> bool {
     }
 }
 
+/// 把 `host:port` 解析成 SocketAddr。
+///
+/// 为什么不让 pingora 自己解析：`HttpPeer::new()` 内部是
+/// `address.to_socket_addrs().unwrap()`，域名解析失败会 **panic 整个 worker**，
+/// systemd 随后重启进程——一个写错的上游地址就能把服务打挂。
+/// 这里先自己解析，失败返回 `None`，由调用方转成正常的 502。
+pub fn resolve_peer_addr(addr: &str) -> Option<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let mut addrs = addr.to_socket_addrs().ok()?;
+    addrs.next()
+}
+
 /// 当前 Unix 毫秒。
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -637,6 +827,33 @@ mod tests {
             backup: false,
             max_conns: 128,
             tls: None,
+        }
+    }
+
+    /// 按池里实际的 (app, route, slot) 构造一个 ProbeTarget，地址从池里读出，
+    /// 与 `set_active_health` 按地址校验的寻址方式保持一致。
+    fn probe_target_for(
+        pool: &UpstreamPool,
+        app_index: usize,
+        route_index: Option<usize>,
+        slot: usize,
+    ) -> ProbeTarget {
+        let addr = pool
+            .set_of(app_index, route_index, None)
+            .and_then(|s| s.slots.get(slot))
+            .map(|s| s.addr.clone())
+            .unwrap_or_else(|| "0.0.0.0:0".to_string());
+        ProbeTarget {
+            app_index,
+            route_index,
+            domain_index: None,
+            slot,
+            addr,
+            tls: false,
+            verify: true,
+            path: String::new(),
+            timeout_ms: 1000,
+            expect_status: vec![],
         }
     }
 
@@ -679,6 +896,7 @@ mod tests {
             },
             listen_ports: Vec::new(),
             upstreams,
+            domain_upstreams: Vec::new(),
             routes: vec![],
             tls: TlsModeConfig::default(),
             policy: Default::default(),
@@ -702,6 +920,18 @@ mod tests {
         }
     }
 
+    fn broken_upstream(addr: &str, port: u16) -> Upstream {
+        Upstream {
+            addr: addr.to_string(),
+            port: Some(port),
+            scheme: homewaf_config::Scheme::Http,
+            weight: 1,
+            backup: false,
+            max_conns: 128,
+            tls: None,
+        }
+    }
+
     fn ip() -> IpAddr {
         "203.0.113.9".parse().unwrap()
     }
@@ -717,7 +947,7 @@ mod tests {
 
         let mut seen = Vec::new();
         for _ in 0..4 {
-            let s = pool.select(0, None, ip(), NOW).unwrap();
+            let s = pool.select(0, None, None, ip(), NOW).unwrap();
             seen.push(s.addr);
         }
         assert_eq!(
@@ -737,7 +967,7 @@ mod tests {
 
         let mut counts = std::collections::HashMap::new();
         for _ in 0..8 {
-            let s = pool.select(0, None, ip(), NOW).unwrap();
+            let s = pool.select(0, None, None, ip(), NOW).unwrap();
             *counts.entry(s.addr).or_insert(0) += 1;
         }
         // 权重 3:1，8 次请求应约 6:2
@@ -754,9 +984,9 @@ mod tests {
 
         // 给第一个压 5 个活跃请求
         for _ in 0..5 {
-            pool.acquire(0, None, 0);
+            pool.acquire(0, None, None, 0);
         }
-        let s = pool.select(0, None, ip(), NOW).unwrap();
+        let s = pool.select(0, None, None, ip(), NOW).unwrap();
         assert_eq!(s.addr, "10.0.0.2:80");
     }
 
@@ -767,9 +997,9 @@ mod tests {
             LbAlgorithm::IpHash,
         )]);
 
-        let first = pool.select(0, None, ip(), NOW).unwrap();
+        let first = pool.select(0, None, None, ip(), NOW).unwrap();
         for _ in 0..10 {
-            let again = pool.select(0, None, ip(), NOW).unwrap();
+            let again = pool.select(0, None, None, ip(), NOW).unwrap();
             assert_eq!(again.addr, first.addr, "同一 IP 应固定命中同一上游");
         }
     }
@@ -784,12 +1014,12 @@ mod tests {
 
         let pool = UpstreamPool::build(&[app]);
         for _ in 0..threshold {
-            pool.mark_failure(0, None, 0, NOW);
+            pool.mark_failure(0, None, None, 0, NOW);
         }
 
         // 第一个已 down，之后只应选到第二个
         for _ in 0..5 {
-            let s = pool.select(0, None, ip(), NOW).unwrap();
+            let s = pool.select(0, None, None, ip(), NOW).unwrap();
             assert_eq!(s.addr, "10.0.0.2:80");
         }
         assert_eq!(pool.down_count(0), 1);
@@ -802,9 +1032,9 @@ mod tests {
         let pool = UpstreamPool::build(&[app]);
 
         for _ in 0..hc.fail_threshold {
-            pool.mark_failure(0, None, 0, NOW);
+            pool.mark_failure(0, None, None, 0, NOW);
         }
-        assert!(pool.select(0, None, ip(), NOW).is_none());
+        assert!(pool.select(0, None, None, ip(), NOW).is_none());
     }
 
     #[test]
@@ -815,13 +1045,13 @@ mod tests {
         let pool = UpstreamPool::build(&[app]);
 
         for _ in 0..hc.fail_threshold {
-            pool.mark_failure(0, None, 0, NOW);
+            pool.mark_failure(0, None, None, 0, NOW);
         }
-        assert!(pool.select(0, None, ip(), NOW).is_none());
+        assert!(pool.select(0, None, None, ip(), NOW).is_none());
 
         // 超过 window 后允许半开试探
         let later = NOW + window_ms + 1;
-        assert!(pool.select(0, None, ip(), later).is_some());
+        assert!(pool.select(0, None, None, ip(), later).is_some());
     }
 
     #[test]
@@ -832,16 +1062,16 @@ mod tests {
         let pool = UpstreamPool::build(&[app]);
 
         for _ in 0..hc.fail_threshold {
-            pool.mark_failure(0, None, 0, NOW);
+            pool.mark_failure(0, None, None, 0, NOW);
         }
 
         // 半开试探成功若干次后恢复
         let later = NOW + window_ms + 1;
         for _ in 0..hc.recover_threshold {
-            pool.mark_success(0, None, 0);
+            pool.mark_success(0, None, None, 0);
         }
         assert_eq!(pool.down_count(0), 0);
-        assert!(pool.select(0, None, ip(), later).is_some());
+        assert!(pool.select(0, None, None, ip(), later).is_some());
     }
 
     #[test]
@@ -858,15 +1088,15 @@ mod tests {
 
         // 主上游健康时不应选备份
         for _ in 0..4 {
-            let s = pool.select(0, None, ip(), NOW).unwrap();
+            let s = pool.select(0, None, None, ip(), NOW).unwrap();
             assert!(!s.backup, "主上游可用时不该用备份");
         }
 
         // 主上游全挂后启用备份
         for _ in 0..hc.fail_threshold {
-            pool.mark_failure(0, None, 0, NOW);
+            pool.mark_failure(0, None, None, 0, NOW);
         }
-        let s = pool.select(0, None, ip(), NOW).unwrap();
+        let s = pool.select(0, None, None, ip(), NOW).unwrap();
         assert!(s.backup, "主池全挂应回落到备份");
         assert_eq!(s.addr, "10.0.0.9:80");
     }
@@ -884,10 +1114,188 @@ mod tests {
         }];
 
         let pool = UpstreamPool::build(&[app]);
-        assert_eq!(pool.select(0, None, ip(), NOW).unwrap().addr, "10.0.0.1:80");
         assert_eq!(
-            pool.select(0, Some(0), ip(), NOW).unwrap().addr,
+            pool.select(0, None, None, ip(), NOW).unwrap().addr,
+            "10.0.0.1:80"
+        );
+        assert_eq!(
+            pool.select(0, Some(0), None, ip(), NOW).unwrap().addr,
             "10.0.0.2:80"
+        );
+    }
+
+    #[test]
+    fn domain_upstreams_override_default_and_yield_to_route() {
+        let mut app = app_with(vec![upstream("10.0.0.1", 80)], LbAlgorithm::RoundRobin);
+        app.domains.aliases = vec!["api2.niao.fun".to_string()];
+        app.domain_upstreams = vec![
+            homewaf_config::DomainUpstream {
+                domains: vec!["api1.niao.fun".to_string()],
+                upstreams: vec![upstream("10.0.0.11", 7863)],
+            },
+            homewaf_config::DomainUpstream {
+                domains: vec!["api2.niao.fun".to_string()],
+                upstreams: vec![upstream("10.0.0.12", 7862)],
+            },
+        ];
+        app.routes = vec![Route {
+            path: "/special".to_string(),
+            upstreams: Some(vec![upstream("10.0.0.99", 9000)]),
+            rewrite: None,
+            policy: None,
+            allow_methods: None,
+            cache: None,
+        }];
+
+        let pool = UpstreamPool::build(&[app]);
+
+        // 应用默认
+        assert_eq!(
+            pool.select(0, None, None, ip(), NOW).unwrap().addr,
+            "10.0.0.1:80"
+        );
+        // 域名专属：同一应用内两个域名各去各的源站
+        assert_eq!(
+            pool.select(0, None, Some(0), ip(), NOW).unwrap().addr,
+            "10.0.0.11:7863"
+        );
+        assert_eq!(
+            pool.select(0, None, Some(1), ip(), NOW).unwrap().addr,
+            "10.0.0.12:7862"
+        );
+        // 路由专属优先于域名专属
+        assert_eq!(
+            pool.select(0, Some(0), Some(1), ip(), NOW).unwrap().addr,
+            "10.0.0.99:9000"
+        );
+        // 域名规则没写上游时回落到默认
+        assert_eq!(
+            pool.select(0, None, Some(9), ip(), NOW).unwrap().addr,
+            "10.0.0.1:80"
+        );
+    }
+
+    #[test]
+    fn broken_ip_upstream_is_skipped_not_panicking() {
+        // 真实事故：域名映射写成 10.0.0.0.4，pingora 的 HttpPeer::new
+        // 在解析失败时 unwrap，直接 panic 掉 worker、进程被 systemd 重启。
+        // 进池前必须剔除，只留下合法的那个。
+        let mut app = app_with(
+            vec![
+                upstream("10.0.0.1", 80),
+                broken_upstream("10.0.0.0.4", 3065),
+            ],
+            LbAlgorithm::RoundRobin,
+        );
+        app.domain_upstreams = vec![homewaf_config::DomainUpstream {
+            domains: vec!["api.niao.fun".to_string()],
+            upstreams: vec![broken_upstream("10.0.0.0.4", 3065)],
+        }];
+        let pool = UpstreamPool::build(&[app]);
+
+        // 默认池只剩合法上游
+        assert_eq!(pool.total_upstreams(), 1, "非法地址不应进池");
+        for _ in 0..3 {
+            assert_eq!(
+                pool.select(0, None, None, ip(), NOW).unwrap().addr,
+                "10.0.0.1:80"
+            );
+        }
+        // 域名维度只有一个非法上游 → 该池为空 → 回落应用默认上游（不会 panic）
+        let sel = pool.select(0, None, Some(0), ip(), NOW).unwrap();
+        assert_eq!(
+            sel.addr, "10.0.0.1:80",
+            "非法域名上游应回落默认，而不是打挂进程"
+        );
+    }
+
+    #[test]
+    fn resolve_peer_addr_rejects_broken_host() {
+        assert!(
+            resolve_peer_addr("10.0.0.0.4:3065").is_none(),
+            "非法 IP 不应解析成功"
+        );
+        assert!(resolve_peer_addr("127.0.0.1:80").is_some());
+        assert!(resolve_peer_addr("[::1]:80").is_some());
+    }
+
+    #[test]
+    fn domain_upstream_https_selects_tls_peer() {
+        // 域名映射里选了 https，选出来的 peer 必须是 TLS 回源、SNI 用后端主机名。
+        // 这条是「协议有没有效果」的最小证据：只改 scheme 字段，其余不变。
+        let mut app = app_with(vec![upstream("10.0.0.1", 80)], LbAlgorithm::RoundRobin);
+        app.domain_upstreams = vec![homewaf_config::DomainUpstream {
+            domains: vec!["secure.niao.fun".to_string()],
+            upstreams: vec![homewaf_config::Upstream {
+                addr: "backend.internal".to_string(),
+                port: Some(8443),
+                scheme: homewaf_config::Scheme::Https,
+                weight: 1,
+                backup: false,
+                max_conns: 128,
+                tls: None,
+            }],
+        }];
+        let pool = UpstreamPool::build(&[app]);
+
+        // 默认上游仍然是明文
+        let plain = pool.select(0, None, None, ip(), NOW).unwrap();
+        assert!(!plain.tls, "应用默认上游是 http，不应走 TLS");
+
+        // 命中域名映射 → TLS 回源
+        let tls = pool.select(0, None, Some(0), ip(), NOW).unwrap();
+        assert!(tls.tls, "https 上游必须走 TLS");
+        assert_eq!(tls.addr, "backend.internal:8443");
+        assert_eq!(tls.sni, "backend.internal", "SNI 应为后端主机名");
+    }
+
+    #[test]
+    fn domain_upstream_weight_and_backup_are_honored() {
+        // 域名映射写多个上游时，负载均衡与备份标记要照常生效，
+        // 不能因为走了「域名」这条新维度就退化成只用第一个。
+        let mut backup = upstream("10.0.0.9", 80);
+        backup.backup = true;
+        let mut app = app_with(vec![upstream("10.0.0.1", 80)], LbAlgorithm::RoundRobin);
+        app.domain_upstreams = vec![homewaf_config::DomainUpstream {
+            domains: vec!["api.niao.fun".to_string()],
+            upstreams: vec![upstream("10.0.0.11", 7863), backup],
+        }];
+        let hc = app.health_check.passive.clone().unwrap_or_default();
+        let pool = UpstreamPool::build(&[app]);
+
+        // 主上游健康时只用主上游
+        for _ in 0..4 {
+            let s = pool.select(0, None, Some(0), ip(), NOW).unwrap();
+            assert_eq!(s.addr, "10.0.0.11:7863");
+            assert!(!s.backup);
+        }
+        // 主上游挂掉后，域名维度的备份上游接管
+        for _ in 0..hc.fail_threshold {
+            pool.mark_failure(0, None, Some(0), 0, NOW);
+        }
+        let s = pool.select(0, None, Some(0), ip(), NOW).unwrap();
+        assert!(s.backup, "主上游全挂应回落到该域名的备份上游");
+        assert_eq!(s.addr, "10.0.0.9:80");
+    }
+
+    #[test]
+    fn domain_upstream_health_is_tracked_separately() {
+        let mut app = app_with(vec![upstream("10.0.0.1", 80)], LbAlgorithm::RoundRobin);
+        app.domain_upstreams = vec![homewaf_config::DomainUpstream {
+            domains: vec!["api.niao.fun".to_string()],
+            upstreams: vec![upstream("10.0.0.11", 7863)],
+        }];
+        let hc = app.health_check.passive.clone().unwrap_or_default();
+        let pool = UpstreamPool::build(&[app]);
+
+        // 把域名专属上游打成不健康：该域名选不到，但应用默认上游不受影响
+        for _ in 0..hc.fail_threshold {
+            pool.mark_failure(0, None, Some(0), 0, NOW);
+        }
+        assert!(pool.select(0, None, Some(0), ip(), NOW).is_none());
+        assert!(
+            pool.select(0, None, None, ip(), NOW).is_some(),
+            "域名级上游故障不能拖累应用默认上游"
         );
     }
 
@@ -898,10 +1306,10 @@ mod tests {
             LbAlgorithm::LeastConn,
         )]);
         // 没 acquire 就 release，不应 panic 或回绕
-        pool.release(0, None, 0);
-        pool.release(0, None, 0);
-        pool.acquire(0, None, 0);
-        assert!(pool.select(0, None, ip(), NOW).is_some());
+        pool.release(0, None, None, 0);
+        pool.release(0, None, None, 0);
+        pool.acquire(0, None, None, 0);
+        assert!(pool.select(0, None, None, ip(), NOW).is_some());
     }
 
     // ============================================================
@@ -916,10 +1324,10 @@ mod tests {
         )]);
 
         assert_eq!(pool.down_count(0), 0);
-        pool.set_active_health(0, 0, false);
+        pool.set_active_health(&probe_target_for(&pool, 0, None, 0), false);
         assert_eq!(pool.down_count(0), 1, "探测失败应标记不健康");
         assert!(
-            pool.select(0, None, ip(), now_ms()).is_none(),
+            pool.select(0, None, None, ip(), now_ms()).is_none(),
             "唯一上游不健康时应选不到"
         );
     }
@@ -931,12 +1339,12 @@ mod tests {
             LbAlgorithm::RoundRobin,
         )]);
 
-        pool.set_active_health(0, 0, false);
-        assert!(pool.select(0, None, ip(), now_ms()).is_none());
+        pool.set_active_health(&probe_target_for(&pool, 0, None, 0), false);
+        assert!(pool.select(0, None, None, ip(), now_ms()).is_none());
 
-        pool.set_active_health(0, 0, true);
+        pool.set_active_health(&probe_target_for(&pool, 0, None, 0), true);
         assert_eq!(pool.down_count(0), 0, "探测成功应恢复");
-        assert!(pool.select(0, None, ip(), now_ms()).is_some());
+        assert!(pool.select(0, None, None, ip(), now_ms()).is_some());
     }
 
     #[test]
@@ -946,10 +1354,10 @@ mod tests {
             LbAlgorithm::RoundRobin,
         )]);
 
-        pool.set_active_health(0, 0, false);
+        pool.set_active_health(&probe_target_for(&pool, 0, None, 0), false);
         // 只剩第二个健康，无论轮询游标在哪都该选到它
         for _ in 0..5 {
-            let s = pool.select(0, None, ip(), now_ms()).unwrap();
+            let s = pool.select(0, None, None, ip(), now_ms()).unwrap();
             assert_eq!(s.addr, "10.0.0.2:80");
         }
     }
@@ -961,7 +1369,7 @@ mod tests {
             LbAlgorithm::RoundRobin,
         )]);
 
-        pool.set_active_health(0, 1, false);
+        pool.set_active_health(&probe_target_for(&pool, 0, None, 1), false);
         let snap = pool.health_snapshot();
         assert_eq!(snap.len(), 2);
         assert!(snap.iter().any(|(a, ok)| a == "10.0.0.1:80" && *ok));
@@ -1027,16 +1435,16 @@ mod tests {
         let pool = UpstreamPool::build(&[app]);
 
         // 连续两次失败还不够下线
-        pool.set_active_health(0, 0, false);
-        pool.set_active_health(0, 0, false);
+        pool.set_active_health(&probe_target_for(&pool, 0, None, 0), false);
+        pool.set_active_health(&probe_target_for(&pool, 0, None, 0), false);
         assert_eq!(pool.down_count(0), 0, "未达 unhealthy_threshold 不该下线");
-        pool.set_active_health(0, 0, false);
+        pool.set_active_health(&probe_target_for(&pool, 0, None, 0), false);
         assert_eq!(pool.down_count(0), 1, "达到阈值应下线");
 
         // 恢复同样要连续两次成功
-        pool.set_active_health(0, 0, true);
+        pool.set_active_health(&probe_target_for(&pool, 0, None, 0), true);
         assert_eq!(pool.down_count(0), 1, "未达 healthy_threshold 不该恢复");
-        pool.set_active_health(0, 0, true);
+        pool.set_active_health(&probe_target_for(&pool, 0, None, 0), true);
         assert_eq!(pool.down_count(0), 0, "达到阈值应恢复");
     }
 
@@ -1046,9 +1454,9 @@ mod tests {
             vec![upstream("10.0.0.1", 80), upstream("10.0.0.2", 80)],
             LbAlgorithm::RoundRobin,
         )]);
-        let first = pool.select(0, None, ip(), NOW).unwrap();
+        let first = pool.select(0, None, None, ip(), NOW).unwrap();
         let second = pool
-            .select_retry(0, None, ip(), NOW, &[first.slot])
+            .select_retry(0, None, None, ip(), NOW, &[first.slot])
             .unwrap();
         assert_ne!(first.addr, second.addr, "重试应换一个上游");
     }

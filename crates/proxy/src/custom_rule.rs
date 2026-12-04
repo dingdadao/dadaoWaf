@@ -9,9 +9,14 @@
 //! | 1 | 拦截 | 返回 403，记事件 |
 //! | 2 | 人机验证 | 走挑战页，通过后放行 |
 //! | 3 | 仅记录 | 记事件，继续正常流程 |
+//! | 4 | 硬封（扩展） | 返回 403，优先级高于放行 |
 //!
-//! 优先级：放行 > 拦截/验证 > 仅记录。放行最高是刻意的——用户显式加白
-//! 一台机器，不应该被同一条链路上的拦截规则推翻。
+//! 优先级：硬封 > 放行 > 拦截/验证 > 仅记录。
+//!
+//! 放行高于拦截是刻意的——用户显式加白一台机器，不应该被同一条链路上的
+//! 拦截规则推翻。但"硬封"必须是例外：它是「这台机器已经失陷/正在打我」的
+//! 终局判断，如果还能被一条顺手加的 `0.0.0.0/8` 白名单救回来，这一档就
+//! 没有存在意义。
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -44,6 +49,8 @@ pub enum CustomDecision {
     Allow(String),
     /// 黑名单命中，规则名
     Deny(String),
+    /// 硬封命中，规则名。优先级高于 `Allow`
+    Block(String),
     /// 需要人机验证，规则名
     Challenge(String),
     /// 只记录，规则名
@@ -55,6 +62,7 @@ impl CustomDecision {
         match self {
             CustomDecision::Allow(n)
             | CustomDecision::Deny(n)
+            | CustomDecision::Block(n)
             | CustomDecision::Challenge(n)
             | CustomDecision::Log(n) => n,
         }
@@ -63,7 +71,7 @@ impl CustomDecision {
     pub fn action_str(&self) -> &'static str {
         match self {
             CustomDecision::Allow(_) => "allow",
-            CustomDecision::Deny(_) => "block",
+            CustomDecision::Deny(_) | CustomDecision::Block(_) => "block",
             CustomDecision::Challenge(_) => "challenge",
             CustomDecision::Log(_) => "log",
         }
@@ -72,9 +80,12 @@ impl CustomDecision {
 
 /// 按顺序求值。
 ///
-/// 先扫一遍放行规则（命中即返回），再取第一条命中的拦截/验证规则，
-/// 最后才考虑"仅记录"。这样即使用户把记录规则排在前面，也不会削弱拦截。
+/// 单趟扫描，每档只记第一条，最后按「硬封 > 放行 > 拦截/验证 > 仅记录」
+/// 的优先级出结果。不能一遇到 `Allow` 就返回：硬封规则可能排在它后面，
+/// 而硬封必须赢。
 pub fn evaluate(rules: &[CustomRule], req: &RuleRequest<'_>, now: i64) -> Option<CustomDecision> {
+    let mut hard_block: Option<String> = None;
+    let mut allow: Option<String> = None;
     let mut blocking: Option<(String, RuleActionKind)> = None;
     let mut log: Option<String> = None;
 
@@ -85,17 +96,25 @@ pub fn evaluate(rules: &[CustomRule], req: &RuleRequest<'_>, now: i64) -> Option
         if !rule_matches(rule, req) {
             continue;
         }
-        let kind = rule.action_kind();
-        match kind {
-            RuleActionKind::Allow => return Some(CustomDecision::Allow(rule_label(rule))),
+        match rule.action_kind() {
+            RuleActionKind::Block if hard_block.is_none() => {
+                hard_block = Some(rule_label(rule));
+            }
+            RuleActionKind::Allow if allow.is_none() => allow = Some(rule_label(rule)),
             RuleActionKind::Deny | RuleActionKind::Challenge if blocking.is_none() => {
-                blocking = Some((rule_label(rule), kind));
+                blocking = Some((rule_label(rule), rule.action_kind()));
             }
             RuleActionKind::Log if log.is_none() => log = Some(rule_label(rule)),
             _ => {}
         }
     }
 
+    if let Some(name) = hard_block {
+        return Some(CustomDecision::Block(name));
+    }
+    if let Some(name) = allow {
+        return Some(CustomDecision::Allow(name));
+    }
     if let Some((name, kind)) = blocking {
         return Some(match kind {
             RuleActionKind::Challenge => CustomDecision::Challenge(name),
@@ -315,6 +334,33 @@ mod tests {
         assert!(matches!(
             evaluate(&rules, &r, NOW),
             Some(CustomDecision::Allow(_))
+        ));
+    }
+
+    #[test]
+    fn hard_block_beats_whitelist_in_any_order() {
+        let headers = http::HeaderMap::new();
+        let groups = HashMap::new();
+        let r = req(&headers, &groups);
+
+        // 白名单在前、硬封在后：不能一遇到 allow 就返回
+        let rules = vec![
+            rule(0, vec![vec![cond("src_ip", "eq", &["10.0.0.0/8"])]]),
+            rule(4, vec![vec![cond("src_ip", "eq", &["10.0.0.5/32"])]]),
+        ];
+        assert!(matches!(
+            evaluate(&rules, &r, NOW),
+            Some(CustomDecision::Block(_))
+        ));
+
+        // 硬封在前也一样
+        let rules = vec![
+            rule(4, vec![vec![cond("src_ip", "eq", &["10.0.0.5/32"])]]),
+            rule(0, vec![vec![cond("src_ip", "eq", &["10.0.0.0/8"])]]),
+        ];
+        assert!(matches!(
+            evaluate(&rules, &r, NOW),
+            Some(CustomDecision::Block(_))
         ));
     }
 
