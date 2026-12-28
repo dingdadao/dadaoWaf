@@ -821,16 +821,73 @@ async fn totp_confirm(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// 控制台内嵌的二维码生成库（离线可用，不走外部 CDN）。
-async fn qrcode_js() -> Response {
+/// 静态文本资源响应（内嵌二进制，零构建步骤，禁用缓存避免升级后浏览器读旧文件）。
+fn static_asset(content_type: &'static str, body: &'static str) -> Response {
     (
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        include_str!("../static/qrcode.js"),
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
     )
         .into_response()
+}
+
+/// 控制台内嵌的二维码生成库（离线可用，不走外部 CDN）。
+async fn qrcode_js() -> Response {
+    static_asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/qrcode.js"),
+    )
+}
+
+async fn styles_css() -> Response {
+    static_asset(
+        "text/css; charset=utf-8",
+        include_str!("../static/styles.css"),
+    )
+}
+
+async fn app_js() -> Response {
+    static_asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/app.js"),
+    )
+}
+
+async fn charts_js() -> Response {
+    static_asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/charts.js"),
+    )
+}
+
+async fn page_overview_js() -> Response {
+    static_asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/pages/overview.js"),
+    )
+}
+
+async fn page_traffic_js() -> Response {
+    static_asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/pages/traffic.js"),
+    )
+}
+
+async fn page_security_js() -> Response {
+    static_asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/pages/security.js"),
+    )
+}
+
+async fn page_ops_js() -> Response {
+    static_asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../static/pages/ops.js"),
+    )
 }
 
 /// 构造路由。
@@ -838,6 +895,13 @@ pub fn router(state: Ctx) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/qrcode.js", get(qrcode_js))
+        .route("/styles.css", get(styles_css))
+        .route("/app.js", get(app_js))
+        .route("/charts.js", get(charts_js))
+        .route("/pages/overview.js", get(page_overview_js))
+        .route("/pages/traffic.js", get(page_traffic_js))
+        .route("/pages/security.js", get(page_security_js))
+        .route("/pages/ops.js", get(page_ops_js))
         // 登录/退出：登录本身不需要认证，其余接口都要有效会话
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
