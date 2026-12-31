@@ -622,6 +622,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (authed) {
     document.body.classList.remove('logged-out');
     refreshSecurityBanner();
+    refreshLockdownStatus();
     updateCertBadge();
     loadOverview();
   } else {
@@ -631,7 +632,30 @@ document.addEventListener('DOMContentLoaded', () => {
   // Light polling on Overview / Statistics
   setInterval(() => {
     if (!adminToken()) return;
+    refreshLockdownStatus();
     if (currentPage === 'overview') loadOverview();
     else if (currentPage === 'statistics' && typeof STATS !== 'undefined' && STATS.tab !== 'reports') loadStatistics();
   }, 30000);
 });
+
+async function refreshLockdownStatus() {
+  if (!adminToken()) return;
+  try {
+    const ld = await api('/lockdown');
+    const btn = document.getElementById('lockdown-btn');
+    const banner = document.getElementById('lockdown-banner');
+    const text = document.getElementById('lockdown-banner-text');
+    if (btn) {
+      btn.style.display = '';
+      btn.textContent = ld.enabled ? '熔断中' : '应急熔断';
+      btn.className = ld.enabled ? 'btn btn-sm btn-danger hide-xs' : 'btn btn-sm btn-danger-outline hide-xs';
+    }
+    if (banner) {
+      banner.style.display = ld.enabled ? 'flex' : 'none';
+      if (ld.enabled && text) {
+        const reason = ld.reason ? `（原因：${ld.reason}）` : '';
+        text.textContent = `应急熔断已开启${reason}：公网流量已返回 503，仅白名单/VPN 网段可访问。`;
+      }
+    }
+  } catch { /* ignore */ }
+}

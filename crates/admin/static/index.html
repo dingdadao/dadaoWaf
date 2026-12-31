@@ -121,6 +121,7 @@
         <span class="status-pill" id="top-mode" title="点击前往防护设置" onclick="gotoPage('system');switchSystemTab('protect')">–</span>
         <span class="status-pill hide-sm" onclick="gotoPage('policies');switchPolicyTab('catalog')">规则 <b id="top-rules">–</b></span>
         <span class="status-pill hide-sm" onclick="gotoPage('bans')">封禁 <b id="top-bans">–</b></span>
+        <button type="button" class="btn btn-sm btn-danger-outline hide-xs" id="lockdown-btn" onclick="gotoPage('system');switchSystemTab('security')" style="display:none" title="点击配置应急熔断">应急熔断</button>
         <button type="button" class="icon-btn" id="theme-btn" onclick="toggleTheme()" title="切换浅色/深色主题" aria-label="切换主题"></button>
         <button type="button" class="btn btn-sm hide-xs" id="security-btn" onclick="openPasswordModal()" style="display:none">账号安全</button>
         <button type="button" class="btn btn-sm" id="logout-btn" onclick="logout()" style="display:none">退出</button>
@@ -129,6 +130,13 @@
 
     <div class="content" id="main-content">
       <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+      <!-- 应急熔断横幅 -->
+      <div id="lockdown-banner" class="alert-banner danger" style="display:none">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <span id="lockdown-banner-text" style="flex:1;min-width:200px">应急熔断已开启：公网流量已切断，仅白名单/VPN 网段可访问。</span>
+        <button type="button" class="btn btn-sm" onclick="gotoPage('system');switchSystemTab('security')">管理熔断</button>
+      </div>
 
       <!-- 安全提醒横幅 -->
       <div id="security-banner" class="alert-banner warn" style="display:none">
@@ -787,6 +795,8 @@
           <div class="tabs" id="system-tabs">
             <a data-systemtab="protect" class="active">防护与限流</a>
             <a data-systemtab="network">真实 IP 与网络</a>
+            <a data-systemtab="security">安全与告警</a>
+            <a data-systemtab="audit">审计日志</a>
             <a data-systemtab="geo">地理信息与地图</a>
             <a data-systemtab="leichi">雷池同步</a>
             <a data-systemtab="ops">备份与系统信息</a>
@@ -798,6 +808,24 @@
         </div>
         <div class="tab-panel" data-systemtab="network">
           <div id="settings-network"></div>
+        </div>
+        <div class="tab-panel" data-systemtab="security">
+          <div id="settings-security"><div class="empty">加载中…</div></div>
+        </div>
+        <div class="tab-panel" data-systemtab="audit">
+          <section class="card">
+            <div class="toolbar in-card">
+              <select id="audit-result" onchange="loadAuditLogs()">
+                <option value="">全部结果</option>
+                <option value="ok">成功</option>
+                <option value="denied">拒绝/失败</option>
+                <option value="error">错误</option>
+              </select>
+              <input id="audit-q" placeholder="搜索账号 / IP / 动作 / 目标 / 详情" onkeydown="if(event.key==='Enter')loadAuditLogs()">
+              <button type="button" class="btn btn-primary" onclick="loadAuditLogs()">刷新</button>
+            </div>
+            <div class="table-wrap" id="audit-list"><div class="empty">加载中…</div></div>
+          </section>
         </div>
         <div class="tab-panel" data-systemtab="geo">
           <div id="settings-geo"></div>

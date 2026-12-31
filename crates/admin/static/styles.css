@@ -389,6 +389,7 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: h
   flex-wrap: wrap;
 }
 .alert-banner.warn { background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--warn); }
+.alert-banner.danger { background: var(--danger-bg); border: 1px solid var(--danger-line); color: var(--danger); }
 
 /* ============ Cards & Grids ============ */
 .card, .dcard {

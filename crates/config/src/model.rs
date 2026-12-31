@@ -39,6 +39,38 @@ pub struct Config {
     pub custom_rules: Vec<CustomRule>,
     /// 自定义检测规则（本地规则）：命中后计入检测分数，可直接拦截。
     pub custom_detect_rules: Vec<DetectRule>,
+    /// 应急熔断开关：开启后仅允许白名单网段（内网/VPN）访问，其余流量一律 503。
+    pub lockdown: LockdownConfig,
+}
+
+/// 应急熔断配置。怀疑遭受 AI 自动化入侵或数据泄露时，可一键切断公网访问。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct LockdownConfig {
+    pub enabled: bool,
+    /// 开启熔断后仍允许通过的网段（默认覆盖私有网段、回环与 Tailscale/CGNAT VPN）
+    pub allow_cidrs: Vec<String>,
+    pub reason: String,
+    pub activated_at: Option<i64>,
+}
+
+impl Default for LockdownConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_cidrs: vec![
+                "10.0.0.0/8".to_string(),
+                "172.16.0.0/12".to_string(),
+                "192.168.0.0/16".to_string(),
+                "100.64.0.0/10".to_string(),
+                "127.0.0.0/8".to_string(),
+                "fc00::/7".to_string(),
+                "::1/128".to_string(),
+            ],
+            reason: String::new(),
+            activated_at: None,
+        }
+    }
 }
 
 // ============================================================

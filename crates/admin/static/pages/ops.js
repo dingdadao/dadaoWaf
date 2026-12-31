@@ -315,6 +315,8 @@ function switchSystemTab(tab) {
   document.querySelectorAll('.page[data-page="system"] .tab-panel').forEach(p => p.classList.toggle('active', p.dataset.systemtab === tab));
   document.getElementById('settings-sticky-bar').style.display = ['protect', 'network', 'geo'].includes(tab) ? 'flex' : 'none';
   if (['protect', 'network', 'geo'].includes(tab) && !SYSTEM.cache) loadSettings();
+  if (tab === 'security') loadSecurityTab();
+  if (tab === 'audit') loadAuditLogs();
   if (tab === 'leichi') loadLeichiPage();
   if (tab === 'ops') loadSystemInfo();
 }
@@ -479,6 +481,239 @@ async function downloadGeoip() {
     SYSTEM.cache = await api('/settings');
   } catch (e) { showMsg('下载失败：' + e.message, 'error'); }
   finally { btn.disabled = false; btn.textContent = '一键下载默认库'; }
+}
+
+// ---------- Security, Alerts, Lockdown & Audit ----------
+async function loadSecurityTab() {
+  const box = document.getElementById('settings-security');
+  if (!box) return;
+  try {
+    const [sec, notify, ld] = await Promise.all([
+      api('/admin/security'),
+      api('/notify'),
+      api('/lockdown'),
+    ]);
+    const ev = notify.events || {};
+    box.innerHTML = `
+      <section class="card" style="${ld.enabled ? 'border-color:var(--danger)' : ''}">
+        <header>
+          <div>
+            <h2>应急熔断（一键切断公网）</h2>
+            <p class="card-sub">怀疑遭受 AI 自动化入侵或数据泄露时，立即拒绝所有非白名单流量（返回 503），保留内网/VPN 管理通道。</p>
+          </div>
+          <span class="tag ${ld.enabled ? 'deny' : 'allow'}">${ld.enabled ? '熔断中' : '正常'}</span>
+        </header>
+        <div class="card-body">
+          <div class="form-grid">
+            <div class="field wide"><label for="ld-cidrs">允许通行的白名单网段（逗号分隔）</label><input id="ld-cidrs" value="${esc((ld.allow_cidrs || []).join(', '))}" placeholder="10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8"></div>
+            <div class="field wide"><label for="ld-reason">熔断原因备注</label><input id="ld-reason" value="${esc(ld.reason || '')}" placeholder="例如：发现异常扫描，临时切断公网排查"></div>
+          </div>
+          <div class="btn-row" style="margin-top:12px">
+            <button type="button" class="btn ${ld.enabled ? 'btn-primary' : 'btn-danger'}" onclick="toggleLockdown(${!ld.enabled})">${ld.enabled ? '解除熔断并恢复公网' : '立即开启应急熔断'}</button>
+            <button type="button" class="btn" onclick="saveLockdownCidrs(${!!ld.enabled})">仅保存白名单网段</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <header>
+          <div>
+            <h2>控制台安全策略与会话</h2>
+            <p class="card-sub">当前活跃会话数：<b>${fmtNum(sec.active_sessions || 0)}</b></p>
+          </div>
+          <button type="button" class="btn btn-sm btn-danger-outline" onclick="revokeAllSessions()">注销全部会话</button>
+        </header>
+        <div class="card-body">
+          <div class="check-row" style="margin-top:0;margin-bottom:14px">
+            <label class="check"><input type="checkbox" id="sec-totp-all" ${sec.require_totp_everywhere ? 'checked' : ''}> 全来源强制动态口令（含内网与 VPN，防内网横向移动；开启前请确保已绑定 TOTP）</label>
+          </div>
+          <div class="form-grid cols-3">
+            <div class="field"><label for="sec-ttl">会话绝对有效期（小时）</label><input type="number" id="sec-ttl" min="1" max="720" value="${Math.max(1, Math.round((sec.session_ttl_secs || 86400) / 3600))}"></div>
+            <div class="field"><label for="sec-idle">会话空闲超时（分钟，0 不限）</label><input type="number" id="sec-idle" min="0" max="10080" value="${Math.round((sec.session_idle_secs || 0) / 60)}"></div>
+            <div class="field wide"><label for="sec-token-cidrs">API Token 允许来源网段（逗号分隔，留空不限）</label><input id="sec-token-cidrs" value="${esc((sec.api_token_allowed_cidrs || []).join(', '))}" placeholder="例如仅允许 Certd：10.0.0.14/32"></div>
+          </div>
+          <div class="btn-row" style="margin-top:12px">
+            <button type="button" class="btn btn-primary" onclick="saveAdminSecurity()">保存安全策略</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <header>
+          <div>
+            <h2>实时告警通知</h2>
+            <p class="card-sub">内置去重限频窗口，防止扫描风暴刷屏；秘钥字段已脱敏，留空保留原值。</p>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm" onclick="sendTestNotify()">发送测试告警</button>
+            <button type="button" class="btn btn-sm btn-primary" onclick="saveNotifySettings()">保存告警配置</button>
+          </div>
+        </header>
+        <div class="card-body">
+          <div class="check-row" style="margin-top:0;margin-bottom:14px">
+            <label class="check"><input type="checkbox" id="nf-enabled" ${notify.enabled ? 'checked' : ''}> 启用实时告警推送</label>
+          </div>
+          <div class="form-grid cols-4">
+            <div class="field"><label for="nf-channel">通知渠道</label><select id="nf-channel" onchange="onNotifyChannelChange()">
+              <option value="webhook" ${notify.channel === 'webhook' ? 'selected' : ''}>通用 Webhook (JSON)</option>
+              <option value="wecom" ${notify.channel === 'wecom' ? 'selected' : ''}>企业微信机器人</option>
+              <option value="dingtalk" ${notify.channel === 'dingtalk' ? 'selected' : ''}>钉钉机器人</option>
+              <option value="telegram" ${notify.channel === 'telegram' ? 'selected' : ''}>Telegram Bot</option>
+            </select></div>
+            <div class="field"><label for="nf-severity">最低告警级别</label><select id="nf-severity">
+              <option value="critical" ${notify.min_severity === 'critical' ? 'selected' : ''}>仅严重（Critical）</option>
+              <option value="high" ${notify.min_severity === 'high' ? 'selected' : ''}>高危及以上（High+）</option>
+              <option value="info" ${notify.min_severity === 'info' ? 'selected' : ''}>全部（Info+）</option>
+            </select></div>
+            <div class="field"><label for="nf-dedup">去重窗口（秒）</label><input type="number" id="nf-dedup" min="10" max="86400" value="${notify.dedup_window_secs ?? 300}"></div>
+          </div>
+          <div id="nf-webhook-fields" class="form-grid" style="margin-top:12px">
+            <div class="field wide"><label for="nf-url">Webhook 地址 ${notify.webhook_url_set ? `<span class="muted">（已配置：${esc(notify.webhook_url_masked)}）</span>` : ''}</label><input id="nf-url" type="password" placeholder="${notify.webhook_url_set ? '留空保留已保存地址' : 'https://...'}"></div>
+            <div class="field"><label for="nf-hdr-name">自定义请求头名（可选）</label><input id="nf-hdr-name" value="${esc(notify.secret_header_name || '')}" placeholder="Authorization 或 X-Webhook-Secret"></div>
+            <div class="field"><label for="nf-hdr-val">自定义请求头值 ${notify.secret_header_value_set ? '<span class="muted">（已配置）</span>' : ''}</label><input id="nf-hdr-val" type="password" placeholder="${notify.secret_header_value_set ? '留空保留已保存值' : ''}"></div>
+          </div>
+          <div id="nf-tg-fields" class="form-grid" style="margin-top:12px">
+            <div class="field"><label for="nf-tg-token">Telegram Bot Token ${notify.telegram_bot_token_set ? '<span class="muted">（已配置）</span>' : ''}</label><input id="nf-tg-token" type="password" placeholder="${notify.telegram_bot_token_set ? '留空保留已保存 Token' : '123456:ABC...'}"></div>
+            <div class="field"><label for="nf-tg-chat">Telegram Chat ID</label><input id="nf-tg-chat" value="${esc(notify.telegram_chat_id || '')}" placeholder="-1001234567890"></div>
+          </div>
+          <div class="check-row" style="margin-top:14px;flex-wrap:wrap">
+            <label class="check"><input type="checkbox" id="nf-ev-lockout" ${ev.login_failure_lockout !== false ? 'checked' : ''}> 登录爆破锁定</label>
+            <label class="check"><input type="checkbox" id="nf-ev-newip" ${ev.login_new_ip !== false ? 'checked' : ''}> 新 IP / 公网登录</label>
+            <label class="check"><input type="checkbox" id="nf-ev-token" ${ev.auth_token_failure !== false ? 'checked' : ''}> API Token 失败</label>
+            <label class="check"><input type="checkbox" id="nf-ev-config" ${ev.config_change !== false ? 'checked' : ''}> 关键配置变更</label>
+            <label class="check"><input type="checkbox" id="nf-ev-tamper" ${ev.tamper_alert !== false ? 'checked' : ''}> 防篡改告警</label>
+            <label class="check"><input type="checkbox" id="nf-ev-ban" ${ev.ban_spike !== false ? 'checked' : ''}> 封禁突增</label>
+            <label class="check"><input type="checkbox" id="nf-ev-lockdown" ${ev.lockdown_toggle !== false ? 'checked' : ''}> 应急熔断切换</label>
+          </div>
+        </div>
+      </section>`;
+    onNotifyChannelChange();
+  } catch (e) { box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
+}
+
+function onNotifyChannelChange() {
+  const ch = document.getElementById('nf-channel')?.value || 'webhook';
+  const wh = document.getElementById('nf-webhook-fields');
+  const tg = document.getElementById('nf-tg-fields');
+  if (wh) wh.style.display = ch === 'telegram' ? 'none' : '';
+  if (tg) tg.style.display = ch === 'telegram' ? '' : 'none';
+}
+
+function collectNotifyPayload() {
+  return {
+    enabled: !!document.getElementById('nf-enabled')?.checked,
+    channel: document.getElementById('nf-channel')?.value || 'webhook',
+    webhook_url: document.getElementById('nf-url')?.value.trim() || '',
+    telegram_bot_token: document.getElementById('nf-tg-token')?.value.trim() || '',
+    telegram_chat_id: document.getElementById('nf-tg-chat')?.value.trim() || '',
+    secret_header_name: document.getElementById('nf-hdr-name')?.value.trim() || '',
+    secret_header_value: document.getElementById('nf-hdr-val')?.value.trim() || '',
+    dedup_window_secs: parseInt(document.getElementById('nf-dedup')?.value || '300', 10) || 300,
+    min_severity: document.getElementById('nf-severity')?.value || 'high',
+    events: {
+      login_failure_lockout: !!document.getElementById('nf-ev-lockout')?.checked,
+      login_new_ip: !!document.getElementById('nf-ev-newip')?.checked,
+      auth_token_failure: !!document.getElementById('nf-ev-token')?.checked,
+      config_change: !!document.getElementById('nf-ev-config')?.checked,
+      tamper_alert: !!document.getElementById('nf-ev-tamper')?.checked,
+      ban_spike: !!document.getElementById('nf-ev-ban')?.checked,
+      lockdown_toggle: !!document.getElementById('nf-ev-lockdown')?.checked,
+    },
+  };
+}
+
+async function saveNotifySettings() {
+  try {
+    await api('/notify', { method: 'PUT', body: JSON.stringify(collectNotifyPayload()) });
+    showMsg('告警配置已保存');
+    loadSecurityTab();
+  } catch (e) { showMsg('保存告警配置失败：' + e.message, 'error'); }
+}
+
+async function sendTestNotify() {
+  try {
+    await api('/notify/test', { method: 'POST', body: JSON.stringify(collectNotifyPayload()) });
+    showMsg('测试告警已发送，请检查接收端');
+  } catch (e) { showMsg('测试发送失败：' + e.message, 'error'); }
+}
+
+async function saveAdminSecurity() {
+  const ttlHours = parseInt(document.getElementById('sec-ttl')?.value || '24', 10) || 24;
+  const idleMins = parseInt(document.getElementById('sec-idle')?.value || '120', 10) || 0;
+  const cidrs = (document.getElementById('sec-token-cidrs')?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+  const payload = {
+    require_totp_everywhere: !!document.getElementById('sec-totp-all')?.checked,
+    session_ttl_secs: ttlHours * 3600,
+    session_idle_secs: idleMins > 0 ? idleMins * 60 : 0,
+    api_token_allowed_cidrs: cidrs,
+  };
+  try {
+    await api('/admin/security', { method: 'PUT', body: JSON.stringify(payload) });
+    showMsg('控制台安全策略已保存');
+    loadSecurityTab();
+  } catch (e) { showMsg('保存失败：' + e.message, 'error'); }
+}
+
+async function revokeAllSessions() {
+  const ok = await uiConfirm('将注销包括当前浏览器在内的全部活跃会话，需重新登录。确认继续？', { title: '注销全部会话', okText: '确认注销', danger: true });
+  if (!ok) return;
+  try {
+    await api('/logout-all', { method: 'POST' });
+    localStorage.removeItem(TOKEN_KEY);
+    location.reload();
+  } catch (e) { showMsg('操作失败：' + e.message, 'error'); }
+}
+
+async function toggleLockdown(enable) {
+  const cidrs = (document.getElementById('ld-cidrs')?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+  const reason = document.getElementById('ld-reason')?.value.trim() || '';
+  const msg = enable
+    ? '开启后所有非白名单/非 VPN 流量将立即收到 503，确定开启应急熔断？'
+    : '确认解除应急熔断并恢复正常公网访问？';
+  const ok = await uiConfirm(msg, { title: enable ? '开启应急熔断' : '解除应急熔断', okText: enable ? '确认熔断' : '恢复访问', danger: enable });
+  if (!ok) return;
+  try {
+    await api('/lockdown', { method: 'POST', body: JSON.stringify({ enabled: enable, allow_cidrs: cidrs, reason }) });
+    showMsg(enable ? '应急熔断已开启' : '应急熔断已解除');
+    if (typeof refreshLockdownStatus === 'function') refreshLockdownStatus();
+    loadSecurityTab();
+  } catch (e) { showMsg('熔断切换失败：' + e.message, 'error'); }
+}
+
+async function saveLockdownCidrs(enabled) {
+  const cidrs = (document.getElementById('ld-cidrs')?.value || '').split(',').map(s => s.trim()).filter(Boolean);
+  const reason = document.getElementById('ld-reason')?.value.trim() || '';
+  try {
+    await api('/lockdown', { method: 'POST', body: JSON.stringify({ enabled, allow_cidrs: cidrs, reason }) });
+    showMsg('熔断白名单网段已保存');
+    loadSecurityTab();
+  } catch (e) { showMsg('保存失败：' + e.message, 'error'); }
+}
+
+async function loadAuditLogs() {
+  const el = document.getElementById('audit-list');
+  if (!el) return;
+  const result = document.getElementById('audit-result')?.value || '';
+  const q = document.getElementById('audit-q')?.value.trim() || '';
+  const params = new URLSearchParams({ limit: '200' });
+  if (result) params.set('result', result);
+  if (q) params.set('q', q);
+  try {
+    const res = await api('/audit-logs?' + params);
+    const rows = res.items || [];
+    if (!rows.length) { el.innerHTML = '<div class="empty">暂无审计记录</div>'; return; }
+    el.innerHTML = `<table>
+      <thead><tr><th>时间</th><th>操作者</th><th>来源 IP</th><th>动作</th><th>目标</th><th>结果</th><th>详情</th></tr></thead>
+      <tbody>${rows.map(r => `<tr>
+        <td class="mono muted nowrap">${esc(fmtTime(r.ts))}</td>
+        <td>${esc(r.actor || '—')}</td>
+        <td class="mono">${esc(r.source_ip || '—')}</td>
+        <td><code>${esc(r.action)}</code></td>
+        <td class="mono">${esc(r.target || '—')}</td>
+        <td><span class="tag ${r.result === 'ok' ? 'allow' : 'deny'}">${esc(r.result)}</span></td>
+        <td>${esc(r.detail || '')}</td>
+      </tr>`).join('')}</tbody></table>`;
+  } catch (e) { el.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }
 }
 
 // ---------- System Info & Backup ----------

@@ -756,6 +756,20 @@ impl Store {
                 hash  TEXT NOT NULL,
                 PRIMARY KEY (day, app, kind, hash)
             ) WITHOUT ROWID;
+
+            -- 管理面与开放接口操作审计日志（独立于安全事件，便于事后溯源）。
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts        INTEGER NOT NULL,
+                actor     TEXT NOT NULL DEFAULT '',
+                source_ip TEXT NOT NULL DEFAULT '',
+                action    TEXT NOT NULL,
+                target    TEXT NOT NULL DEFAULT '',
+                result    TEXT NOT NULL DEFAULT 'ok',
+                detail    TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);
             "#,
         )?;
 
@@ -1729,6 +1743,110 @@ impl Store {
     }
 
     // ============================================================
+    // 审计日志
+    // ============================================================
+
+    /// 写入一条管理面/开放接口操作审计记录。
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_audit(&self, entry: &AuditLog) -> Result<i64, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
+        conn.execute(
+            r#"
+            INSERT INTO audit_logs (ts, actor, source_ip, action, target, result, detail)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+            params![
+                entry.ts,
+                entry.actor,
+                entry.source_ip,
+                entry.action,
+                entry.target,
+                entry.result,
+                entry.detail,
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// 分页查询审计日志，返回 `(记录列表, 总条数)`。
+    pub fn query_audit_logs(&self, q: &AuditQuery) -> Result<(Vec<AuditLog>, usize), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
+        let mut conds: Vec<String> = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(since) = q.since {
+            conds.push("ts >= ?".to_string());
+            args.push(since.into());
+        }
+        if let Some(ref action) = q.action {
+            if !action.is_empty() {
+                conds.push("action = ?".to_string());
+                args.push(action.clone().into());
+            }
+        }
+        if let Some(ref result) = q.result {
+            if !result.is_empty() {
+                conds.push("result = ?".to_string());
+                args.push(result.clone().into());
+            }
+        }
+        if let Some(ref kw) = q.keyword {
+            let trimmed = kw.trim();
+            if !trimmed.is_empty() {
+                let pat = format!("%{trimmed}%");
+                conds.push("(actor LIKE ? OR source_ip LIKE ? OR action LIKE ? OR target LIKE ? OR detail LIKE ?)".to_string());
+                for _ in 0..5 {
+                    args.push(pat.clone().into());
+                }
+            }
+        }
+
+        let where_sql = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        let count_sql = format!("SELECT COUNT(*) FROM audit_logs {where_sql}");
+        let total: i64 = conn.query_row(
+            &count_sql,
+            rusqlite::params_from_iter(args.iter()),
+            |r| r.get(0),
+        )?;
+
+        let limit = q.limit.clamp(1, 500) as i64;
+        let offset = q.offset as i64;
+        let list_sql = format!(
+            "SELECT id, ts, actor, source_ip, action, target, result, detail \
+             FROM audit_logs {where_sql} ORDER BY ts DESC, id DESC LIMIT {limit} OFFSET {offset}"
+        );
+        let mut stmt = conn.prepare(&list_sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            Ok(AuditLog {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                actor: r.get(2)?,
+                source_ip: r.get(3)?,
+                action: r.get(4)?,
+                target: r.get(5)?,
+                result: r.get(6)?,
+                detail: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok((out, total as usize))
+    }
+
+    /// 删除早于 `before` 的审计记录。
+    pub fn prune_audit_logs(&self, before: i64) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::Poisoned)?;
+        let n = conn.execute("DELETE FROM audit_logs WHERE ts < ?1", params![before])?;
+        Ok(n)
+    }
+
+    // ============================================================
     // 订阅状态
     // ============================================================
 
@@ -1868,6 +1986,54 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) {
             [],
         );
     }
+}
+
+/// 管理面/开放接口审计日志记录。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AuditLog {
+    pub id: i64,
+    pub ts: i64,
+    pub actor: String,
+    pub source_ip: String,
+    pub action: String,
+    pub target: String,
+    /// `ok` / `denied` / `error`
+    pub result: String,
+    pub detail: String,
+}
+
+impl AuditLog {
+    pub fn new(
+        ts: i64,
+        actor: impl Into<String>,
+        source_ip: impl Into<String>,
+        action: impl Into<String>,
+        target: impl Into<String>,
+        result: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: 0,
+            ts,
+            actor: actor.into(),
+            source_ip: source_ip.into(),
+            action: action.into(),
+            target: target.into(),
+            result: result.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// 审计日志查询条件。
+#[derive(Debug, Clone, Default)]
+pub struct AuditQuery {
+    pub since: Option<i64>,
+    pub action: Option<String>,
+    pub result: Option<String>,
+    pub keyword: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
 }
 
 #[cfg(test)]
@@ -2916,5 +3082,60 @@ mod tests {
         let t = s.traffic_totals(minute, minute + 60, None).unwrap();
         assert_eq!(t.unique_ips, 1, "从明细还原 IP 集合");
         assert_eq!(t.unique_visitors, 1);
+    }
+
+    #[test]
+    fn audit_logs_insert_query_and_prune() {
+        let s = store();
+        s.insert_audit(&AuditLog::new(
+            NOW - 100,
+            "admin",
+            "10.0.0.5",
+            "login",
+            "console",
+            "ok",
+            "登录成功",
+        ))
+        .unwrap();
+        s.insert_audit(&AuditLog::new(
+            NOW - 10,
+            "api_token",
+            "10.0.0.14",
+            "open_api_auth",
+            "/api/open/cert",
+            "denied",
+            "Token 无效",
+        ))
+        .unwrap();
+
+        let (all, total) = s
+            .query_audit_logs(&AuditQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(all[0].action, "open_api_auth");
+
+        let (denied, dt) = s
+            .query_audit_logs(&AuditQuery {
+                result: Some("denied".into()),
+                keyword: Some("10.0.0.14".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(dt, 1);
+        assert_eq!(denied[0].target, "/api/open/cert");
+
+        let removed = s.prune_audit_logs(NOW - 50).unwrap();
+        assert_eq!(removed, 1);
+        let (_, left) = s
+            .query_audit_logs(&AuditQuery {
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(left, 1);
     }
 }

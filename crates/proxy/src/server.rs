@@ -646,6 +646,22 @@ impl ProxyHttp for WafProxy {
             ctx.live_guard = state.limiter.try_acquire_conn(c.real, 0);
         }
 
+        // -1. 应急熔断（Lockdown）：开启后仅允许白名单网段（内网/VPN）访问，其余一律 503。
+        if state.lockdown.enabled && !state.lockdown.is_allowed(ctx.client_ip) {
+            tracing::warn!(
+                target: "homewaf.security",
+                req = %ctx.request_id,
+                client_ip = %ctx.client_ip.map(|i| i.to_string()).unwrap_or_default(),
+                host = %raw_host,
+                path = %path,
+                "应急熔断已开启，拒绝非白名单流量"
+            );
+            self.record_security_event(ctx, EventKind::Acl, "-", &path, "lockdown", 0, "block");
+            ctx.acl_reason = Some("应急熔断中，仅允许白名单/VPN 访问".to_string());
+            ctx.blocked = true;
+            return write_empty(session, 503).await;
+        }
+
         // 0. 硬封（`acl.rules` 里 `action: block`）：在解析 Host、匹配路由之前直接拒绝。
         // 这类地址已经被判定成攻击源/失陷主机，没必要再让它消耗路由匹配与检测。
         // 应用级硬封要等路由命中后才知道是哪个应用，由下面那张 ACL 表补判。

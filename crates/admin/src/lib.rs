@@ -8,6 +8,7 @@
 pub mod certs;
 pub mod geoip;
 pub mod leichi;
+pub mod notify;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -174,17 +175,147 @@ async fn security_headers(req: Request, next: Next) -> Response {
     res
 }
 
-/// 校验请求是否被允许：必须有登录会话。
+/// 管理面安全策略（持久化在 `settings.admin_security`）。
+const ADMIN_SECURITY_KEY: &str = "admin_security";
+const LOCKDOWN_KEY: &str = "lockdown";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+struct AdminSecurityConfig {
+    /// 全来源强制 TOTP（含内网与 VPN）。默认 false 避免升级瞬间锁死未绑定设备，建议在控制台开启。
+    require_totp_everywhere: bool,
+    /// 会话绝对有效期（秒，默认 24h，范围 300..=30d）
+    session_ttl_secs: i64,
+    /// 会话空闲超时（秒，默认 2h；0 表示不限制）
+    session_idle_secs: i64,
+    /// 允许使用 X-SLCE-API-Token 调用开放证书接口的来源网段（空表示不限制）
+    api_token_allowed_cidrs: Vec<String>,
+}
+
+impl Default for AdminSecurityConfig {
+    fn default() -> Self {
+        Self {
+            require_totp_everywhere: false,
+            session_ttl_secs: SESSION_TTL,
+            session_idle_secs: SESSION_IDLE,
+            api_token_allowed_cidrs: Vec::new(),
+        }
+    }
+}
+
+fn load_admin_security(store: &Store) -> AdminSecurityConfig {
+    let mut cfg = store
+        .get_setting::<AdminSecurityConfig>(ADMIN_SECURITY_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    cfg.session_ttl_secs = cfg.session_ttl_secs.clamp(300, 30 * 86_400);
+    cfg.session_idle_secs = if cfg.session_idle_secs <= 0 {
+        0
+    } else {
+        cfg.session_idle_secs.clamp(60, 7 * 86_400)
+    };
+    cfg
+}
+
+fn validate_admin_security(cfg: &AdminSecurityConfig) -> Result<(), String> {
+    if !(300..=30 * 86_400).contains(&cfg.session_ttl_secs) {
+        return Err("会话有效期必须在 300 秒到 30 天之间".to_string());
+    }
+    if cfg.session_idle_secs != 0 && !(60..=7 * 86_400).contains(&cfg.session_idle_secs) {
+        return Err("会话空闲超时必须为 0 或 60 秒到 7 天之间".to_string());
+    }
+    for raw in &cfg.api_token_allowed_cidrs {
+        let s = raw.trim();
+        if s.is_empty() {
+            continue;
+        }
+        s.parse::<ipnet::IpNet>()
+            .map_err(|e| format!("API Token 允许网段 `{s}` 非法：{e}"))?;
+    }
+    Ok(())
+}
+
+/// 进程内会话最近活跃时间，用于实现空闲超时。
+fn session_last_seen() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 进程内已知登录 IP（用于检测新公网/陌生 IP 登录并告警）。
+fn seen_login_ips() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 记录管理面与开放接口操作审计（持久化到 SQLite + 输出 `homewaf.security` 结构化日志）。
+fn record_audit(
+    ctx: &AdminState,
+    actor: &str,
+    src: &str,
+    action: &str,
+    target: &str,
+    result: &str,
+    detail: &str,
+) {
+    let entry = homewaf_store::AuditLog::new(
+        homewaf_acl::now_unix(),
+        actor,
+        src,
+        action,
+        target,
+        result,
+        detail,
+    );
+    if let Err(e) = ctx.store.insert_audit(&entry) {
+        tracing::warn!(error = %e, action, "写入审计日志失败");
+    }
+    tracing::info!(
+        target: "homewaf.security",
+        actor,
+        source_ip = src,
+        action,
+        target,
+        result,
+        detail,
+        "审计记录"
+    );
+}
+
+fn peer_from_ext(ext: &axum::http::Extensions) -> Option<IpAddr> {
+    ext.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip())
+}
+
+/// 校验请求是否被允许：必须有未过期、未空闲超时的登录会话。
 fn authorized(state: &AdminState, headers: &HeaderMap) -> bool {
     let Some(token) = bearer(headers) else {
         return false;
     };
     let now = homewaf_acl::now_unix();
+    let sec = load_admin_security(&state.store);
     let Ok(mut sessions) = state.sessions.lock() else {
         return false;
     };
     sessions.retain(|_, exp| *exp > now);
-    sessions.contains_key(token)
+    if !sessions.contains_key(token) {
+        return false;
+    }
+    if sec.session_idle_secs > 0 {
+        if let Ok(mut seen) = session_last_seen().lock() {
+            seen.retain(|k, _| sessions.contains_key(k));
+            if let Some(last) = seen.get(token).copied() {
+                if now - last > sec.session_idle_secs {
+                    sessions.remove(token);
+                    seen.remove(token);
+                    return false;
+                }
+            }
+            seen.insert(token.to_string(), now);
+        }
+    }
+    true
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -195,8 +326,10 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-/// 会话有效期：7 天。认证一次后信任本机浏览器，避免频繁登录。
-const SESSION_TTL: i64 = 7 * 24 * 3_600;
+/// 默认会话绝对有效期：24 小时（可在「系统设置 → 安全与审计」中调整）。
+const SESSION_TTL: i64 = 24 * 3_600;
+/// 默认会话空闲超时：2 小时。
+const SESSION_IDLE: i64 = 2 * 3_600;
 /// 同一来源连续失败多少次后暂时拒绝登录
 const LOGIN_MAX_FAILS: u32 = 5;
 /// 失败计数窗口（秒）
@@ -204,10 +337,45 @@ const LOGIN_WINDOW: i64 = 600;
 /// TOTP 时间步长（秒）
 const TOTP_STEP: i64 = 30;
 
-/// 登录来源。按系统设置中「真实 IP」的头部顺序（`real_ip.header_priority`）依次尝试，
-/// 反代会用还原后的客户端 IP 覆盖这些头；单个头含逗号时取最后一跳。
-/// 取不到时说明是本机/局域网直连，按局域网处理。
-fn source_ip(real_ip: &RealIpConfig, headers: &HeaderMap) -> Option<IpAddr> {
+/// 判断直连来源是否属于可信代理（仅可信代理才有权通过转发头传递真实客户端 IP）。
+///
+/// 防御关键：若不校验 `peer`，任何公网直连客户端只需伪造 `X-Forwarded-For: 127.0.0.1`
+/// 即可同时绕过 TOTP 动态口令与登录防爆破锁定。
+fn is_trusted_proxy_peer(real_ip: &RealIpConfig, headers: &HeaderMap, peer: IpAddr) -> bool {
+    // 配置了回源标记头时，必须先通过标记头校验（常量时间比较）。
+    if let Some(secret_header) = real_ip.secret_header.as_deref() {
+        let name = secret_header.trim();
+        if !name.is_empty() {
+            let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) else {
+                return false;
+            };
+            if let Some(expected) = real_ip.secret.as_deref() {
+                if !expected.is_empty() && !ct_eq(val.trim().as_bytes(), expected.trim().as_bytes()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    if real_ip.trust_any_source {
+        return true;
+    }
+    if real_ip.trusted_proxies.iter().any(|net| net.contains(&peer)) {
+        return true;
+    }
+    real_ip.trust_private_source && is_lan(Some(peer))
+}
+
+/// 还原客户端来源 IP。
+///
+/// - 当传入 `peer` 且其**不是**可信代理时，直接忽略所有转发头，防止伪造 IP 绕过 TOTP / 限流。
+/// - 仅在可信代理（或未提供 `peer` 的纯头部解析单测）场景下，按 `real_ip.header_priority` 解析转发头。
+fn source_ip(real_ip: &RealIpConfig, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+    if let Some(p) = peer {
+        if !is_trusted_proxy_peer(real_ip, headers, p) {
+            return Some(p);
+        }
+    }
     let names = if real_ip.header_priority.is_empty() {
         homewaf_config::default_real_ip_headers()
     } else {
@@ -225,7 +393,7 @@ fn source_ip(real_ip: &RealIpConfig, headers: &HeaderMap) -> Option<IpAddr> {
             return Some(ip);
         }
     }
-    None
+    peer
 }
 
 /// 是否属于局域网/回环。取不到来源时按局域网处理（只可能是本机直连）。
@@ -247,10 +415,6 @@ fn is_lan(ip: Option<IpAddr>) -> bool {
             (head & 0xfe00) == 0xfc00 || (head & 0xffc0) == 0xfe80
         }
     }
-}
-
-fn client_key(real_ip: &RealIpConfig, headers: &HeaderMap, peer: IpAddr) -> String {
-    source_ip(real_ip, headers).unwrap_or(peer).to_string()
 }
 
 /// 解析 base32 编码的 TOTP 密钥（兼容空格、连字符与补位 `=`）。
@@ -539,13 +703,17 @@ fn text(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, msg.into()).into_response()
 }
 
-fn issue_session(ctx: &AdminState, now: i64) -> String {
-    let token = random_token();
+fn issue_session(ctx: &AdminState, now: i64) -> Result<(String, i64), String> {
+    let token = random_token()?;
+    let ttl = load_admin_security(&ctx.store).session_ttl_secs;
     if let Ok(mut sessions) = ctx.sessions.lock() {
         sessions.retain(|_, exp| *exp > now);
-        sessions.insert(token.clone(), now + SESSION_TTL);
+        sessions.insert(token.clone(), now + ttl);
     }
-    token
+    if let Ok(mut seen) = session_last_seen().lock() {
+        seen.insert(token.clone(), now);
+    }
+    Ok((token, ttl))
 }
 
 enum BindStep {
@@ -617,11 +785,28 @@ async fn login(
 ) -> Response {
     let now = homewaf_acl::now_unix();
     let real_ip = ctx.shared.load_full().real_ip.clone();
-    // 有转发头按系统设置的头序还原，没有则用 TCP 直连地址；据此判断是否公网
-    let ip = source_ip(&real_ip, &headers).unwrap_or(peer.ip());
+    let sec = load_admin_security(&ctx.store);
+    // 仅当直连来源是可信代理时才采信转发头，否则强制使用 TCP peer.ip()
+    let ip = source_ip(&real_ip, &headers, Some(peer.ip())).unwrap_or(peer.ip());
     let lan = is_lan(Some(ip));
-    let src = client_key(&real_ip, &headers, peer.ip());
+    let src = ip.to_string();
     if let Some(wait) = login_blocked(&ctx, &src, now) {
+        record_audit(
+            &ctx,
+            &body.username,
+            &src,
+            "login_lockout",
+            "console",
+            "denied",
+            "登录失败次数过多，来源已临时锁定",
+        );
+        notify::send_async(
+            ctx.store.clone(),
+            notify::Severity::Critical,
+            "login_lockout",
+            "控制台登录触发爆破锁定".to_string(),
+            format!("来源 IP：{src}，锁定剩余 {wait} 秒"),
+        );
         let retry = wait
             .max(1)
             .to_string()
@@ -646,29 +831,72 @@ async fn login(
         || !verify_password(&auth.password_hash, &body.password)
     {
         record_login_failure(&ctx, &src, now);
+        record_audit(
+            &ctx,
+            &username,
+            &src,
+            "login",
+            "console",
+            "denied",
+            "账号或密码错误",
+        );
+        if login_blocked(&ctx, &src, now).is_some() {
+            notify::send_async(
+                ctx.store.clone(),
+                notify::Severity::Critical,
+                "login_lockout",
+                "控制台登录连续失败已锁定".to_string(),
+                format!("来源 IP：{src}，连续失败达 {LOGIN_MAX_FAILS} 次"),
+            );
+        }
         return text(StatusCode::UNAUTHORIZED, "账号或密码错误");
     }
 
     if auth.totp_enabled {
-        // 已绑定：公网必须带有效动态码；局域网只校验密码，便于应急登录
-        if !lan {
+        // 开启 require_totp_everywhere 后，内网与 VPN 同样必须校验动态口令
+        if !lan || sec.require_totp_everywhere {
             let Some(secret) = auth.totp_secret.as_deref().and_then(decode_totp_secret) else {
                 return internal("动态口令密钥损坏，请在控制台中重新绑定").into_response();
             };
             if body.totp.trim().is_empty() {
                 // 没填不算一次失败，只是提示前端补填
-                return text(StatusCode::UNAUTHORIZED, "公网登录需要动态验证码");
+                return text(
+                    StatusCode::UNAUTHORIZED,
+                    if sec.require_totp_everywhere {
+                        "已开启全来源强制验证，请输入动态验证码"
+                    } else {
+                        "公网登录需要动态验证码"
+                    },
+                );
             }
             if !verify_totp(&secret, &body.totp, now, &ctx.totp_last) {
                 record_login_failure(&ctx, &src, now);
+                record_audit(
+                    &ctx,
+                    &username,
+                    &src,
+                    "login",
+                    "console",
+                    "denied",
+                    "动态验证码错误或已过期",
+                );
                 return text(StatusCode::UNAUTHORIZED, "动态验证码错误或已过期");
             }
         }
     } else {
-        match bind_step(&ctx, &mut auth, &body, lan, now) {
+        match bind_step(&ctx, &mut auth, &body, lan && !sec.require_totp_everywhere, now) {
             BindStep::Pending(res) => return res,
             BindStep::Failed(res) => {
                 record_login_failure(&ctx, &src, now);
+                record_audit(
+                    &ctx,
+                    &username,
+                    &src,
+                    "totp_bind",
+                    "console",
+                    "denied",
+                    "动态口令绑定校验失败",
+                );
                 return res;
             }
             BindStep::Done => {}
@@ -678,10 +906,43 @@ async fn login(
     if let Ok(mut fails) = ctx.login_failures.lock() {
         fails.remove(&src);
     }
-    let token = issue_session(&ctx, now);
+    let (token, expires_in) = match issue_session(&ctx, now) {
+        Ok(v) => v,
+        Err(e) => return internal(e).into_response(),
+    };
+    let is_new_ip = seen_login_ips()
+        .lock()
+        .map(|mut set| set.insert(src.clone()))
+        .unwrap_or(false);
+    record_audit(
+        &ctx,
+        &username,
+        &src,
+        "login",
+        "console",
+        "ok",
+        if lan { "局域网登录成功" } else { "公网登录成功" },
+    );
+    if !lan || is_new_ip {
+        notify::send_async(
+            ctx.store.clone(),
+            if lan {
+                notify::Severity::High
+            } else {
+                notify::Severity::Critical
+            },
+            "login_new_ip",
+            if lan {
+                "控制台检测到新内网 IP 登录".to_string()
+            } else {
+                "控制台检测到公网登录".to_string()
+            },
+            format!("账号：{username}，来源 IP：{src}"),
+        );
+    }
     Json(LoginReply {
         token,
-        expires_in: SESSION_TTL,
+        expires_in,
         must_change_password: auth.must_change_password,
     })
     .into_response()
@@ -696,8 +957,48 @@ async fn logout(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
         if let Ok(mut sessions) = ctx.sessions.lock() {
             sessions.remove(token);
         }
+        if let Ok(mut seen) = session_last_seen().lock() {
+            seen.remove(token);
+        }
     }
+    record_audit(&ctx, "admin", "", "logout", "console", "ok", "退出登录");
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// 注销全部活跃会话（包括当前浏览器），怀疑令牌泄露时一键踢下线。
+async fn logout_all(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    let count = ctx
+        .sessions
+        .lock()
+        .map(|mut s| {
+            let n = s.len();
+            s.clear();
+            n
+        })
+        .unwrap_or(0);
+    if let Ok(mut seen) = session_last_seen().lock() {
+        seen.clear();
+    }
+    record_audit(
+        &ctx,
+        "admin",
+        "",
+        "logout_all",
+        "console",
+        "ok",
+        &format!("已强制注销 {count} 个会话"),
+    );
+    notify::send_async(
+        ctx.store.clone(),
+        notify::Severity::High,
+        "config_change",
+        "控制台已注销全部会话".to_string(),
+        format!("共注销 {count} 个活跃会话"),
+    );
+    Json(serde_json::json!({"ok": true, "revoked": count})).into_response()
 }
 
 #[derive(Serialize)]
@@ -752,12 +1053,26 @@ async fn change_password(
     if let Err(e) = save_admin_auth(&ctx.store, &auth) {
         return internal(e).into_response();
     }
+    let now = homewaf_acl::now_unix();
+    let ttl = load_admin_security(&ctx.store).session_ttl_secs;
     if let Some(token) = bearer(&headers).map(str::to_string) {
         if let Ok(mut sessions) = ctx.sessions.lock() {
             sessions.clear();
-            sessions.insert(token, homewaf_acl::now_unix() + SESSION_TTL);
+            sessions.insert(token.clone(), now + ttl);
+        }
+        if let Ok(mut seen) = session_last_seen().lock() {
+            seen.clear();
+            seen.insert(token, now);
         }
     }
+    record_audit(&ctx, &auth.username, "", "change_password", "console", "ok", "已修改管理密码并踢出其他会话");
+    notify::send_async(
+        ctx.store.clone(),
+        notify::Severity::High,
+        "config_change",
+        "控制台管理密码已修改".to_string(),
+        "其他活跃会话已被注销".to_string(),
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -818,6 +1133,14 @@ async fn totp_confirm(
     if let Err(e) = save_admin_auth(&ctx.store, &auth) {
         return internal(e).into_response();
     }
+    record_audit(&ctx, &auth.username, "", "totp_bind", "console", "ok", "已启用动态口令");
+    notify::send_async(
+        ctx.store.clone(),
+        notify::Severity::High,
+        "config_change",
+        "控制台已启用动态口令（TOTP）".to_string(),
+        format!("账号：{}", auth.username),
+    );
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -905,10 +1228,19 @@ pub fn router(state: Ctx) -> Router {
         // 登录/退出：登录本身不需要认证，其余接口都要有效会话
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
+        .route("/api/logout-all", post(logout_all))
         .route("/api/auth", get(auth_status))
         .route("/api/auth/password", post(change_password))
         .route("/api/totp/start", post(totp_start))
         .route("/api/totp/confirm", post(totp_confirm))
+        .route(
+            "/api/admin/security",
+            get(get_admin_security).put(put_admin_security),
+        )
+        .route("/api/audit-logs", get(list_audit_logs))
+        .route("/api/notify", get(get_notify).put(put_notify))
+        .route("/api/notify/test", post(test_notify))
+        .route("/api/lockdown", get(get_lockdown).post(set_lockdown))
         .route("/api/stats", get(stats))
         .route("/api/stats/geo", get(geo_stats))
         .route("/api/security", get(security))
@@ -3369,6 +3701,25 @@ async fn scan_app_tamper(
         }
     }
 
+    if !scan.changes.is_empty() {
+        record_audit(
+            &ctx,
+            "system",
+            "",
+            "tamper_alert",
+            &id,
+            "denied",
+            &format!("检测到 {} 处文件变动", scan.changes.len()),
+        );
+        notify::send_async(
+            ctx.store.clone(),
+            notify::Severity::Critical,
+            "tamper",
+            format!("网页防篡改告警：{id}"),
+            format!("手动扫描检测到 {} 处文件变动", scan.changes.len()),
+        );
+    }
+
     Json(scan).into_response()
 }
 
@@ -5003,6 +5354,16 @@ async fn put_setting(
                     return (StatusCode::BAD_REQUEST, err).into_response();
                 }
             }
+            record_audit(&ctx, "admin", "", "setting_update", &key, "ok", "已更新系统设置");
+            if matches!(key.as_str(), "protection" | "acl" | "real_ip" | "lockdown" | "admin_security") {
+                notify::send_async(
+                    ctx.store.clone(),
+                    notify::Severity::High,
+                    "config_change",
+                    format!("关键配置已变更：{key}"),
+                    "请在控制台「审计日志」确认是否为本人操作".to_string(),
+                );
+            }
             Json(serde_json::json!({"ok": true})).into_response()
         }
         Err(e) => {
@@ -5093,6 +5454,22 @@ async fn set_acl_mode(
     if let Err(e) = ctx.store.set_setting(ACL_SETTING, &acl, now) {
         return internal(e).into_response();
     }
+    record_audit(
+        &ctx,
+        "admin",
+        "",
+        "acl_mode",
+        "acl",
+        "ok",
+        &format!("ACL 默认模式切换为 {:?}", acl.mode),
+    );
+    notify::send_async(
+        ctx.store.clone(),
+        notify::Severity::High,
+        "config_change",
+        "ACL 默认策略已切换".to_string(),
+        format!("当前模式：{:?}", acl.mode),
+    );
 
     match reload_state(&ctx) {
         Ok(()) => Json(serde_json::json!({"ok": true, "mode": acl.mode})).into_response(),
@@ -5215,6 +5592,14 @@ fn check_setting_type(key: &str, value: &serde_json::Value) -> Result<(), String
             .map(|_| ())
             .ok_or_else(|| "leichi_token 必须是字符串".to_string()),
         "leichi_last_sync" => Ok(()),
+        "lockdown" => serde_json::from_value::<homewaf_config::LockdownConfig>(value.clone())
+            .map(|_| ())
+            .map_err(|e| format!("lockdown 结构不合法：{e}")),
+        "admin_security" => serde_json::from_value::<AdminSecurityConfig>(value.clone())
+            .map_err(|e| format!("admin_security 结构不合法：{e}"))
+            .and_then(|cfg| validate_admin_security(&cfg)),
+        // notify 包含秘钥，请使用专用 /api/notify 接口以保留脱敏合并语义
+        "notify" => Err("请使用 /api/notify 接口修改告警配置".to_string()),
         // 未知 key 直接拒绝，避免往库里塞垃圾
         other => Err(format!("未知的设置项 `{other}`")),
     }
@@ -5315,6 +5700,14 @@ async fn system_backup(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
     });
 
     let filename = format!("homewaf-backup-{}.json", homewaf_acl::now_unix());
+    record_audit(&ctx, "admin", "", "backup_export", &filename, "ok", "已导出配置快照");
+    notify::send_async(
+        ctx.store.clone(),
+        notify::Severity::High,
+        "config_change",
+        "控制台配置备份已导出".to_string(),
+        format!("文件名：{filename}"),
+    );
     (
         [
             (
@@ -5349,12 +5742,30 @@ async fn system_prune(
     let days = input.days.clamp(1, 3_650) as i64;
     let before = homewaf_acl::now_unix() - days * 86_400;
     match ctx.store.prune_events(before) {
-        Ok(removed) => Json(serde_json::json!({
-            "ok": true,
-            "removed": removed,
-            "before": before,
-        }))
-        .into_response(),
+        Ok(removed) => {
+            record_audit(
+                &ctx,
+                "admin",
+                "",
+                "events_prune",
+                "events",
+                "ok",
+                &format!("清理 {days} 天前事件共 {removed} 条"),
+            );
+            notify::send_async(
+                ctx.store.clone(),
+                notify::Severity::High,
+                "config_change",
+                "安全事件历史已被清理".to_string(),
+                format!("清理 {days} 天前事件，共删除 {removed} 条"),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "removed": removed,
+                "before": before,
+            }))
+            .into_response()
+        }
         Err(e) => internal(e).into_response(),
     }
 }
@@ -6635,6 +7046,7 @@ fn delete_cert_inner(ctx: &AdminState, id: i64) -> Result<(), ApiError> {
     match ctx.store.delete_certificate(id).map_err(internal)? {
         true => {
             tracing::info!(target: "homewaf.security", cert_id = id, name = %name, "证书已删除");
+            record_audit(ctx, "admin", "", "cert_delete", &format!("cert:{id}"), "ok", &name);
             // 删掉的正好是默认证书时，重新指定一张，避免没有兜底证书
             let rows = ctx.store.list_certificates().map_err(internal)?;
             if !rows.iter().any(|r| r.is_default) {
@@ -6787,44 +7199,390 @@ async fn rotate_api_token(State(ctx): State<Ctx>, headers: HeaderMap) -> Respons
     if !authorized(&ctx, &headers) {
         return unauthorized();
     }
-    let token = random_token();
+    let token = match random_token() {
+        Ok(t) => t,
+        Err(e) => return internal(e).into_response(),
+    };
     match ctx
         .store
         .set_setting(API_TOKEN_KEY, &token, homewaf_acl::now_unix())
     {
-        Ok(()) => Json(serde_json::json!({"ok": true, "token": token})).into_response(),
+        Ok(()) => {
+            record_audit(&ctx, "admin", "", "api_token_rotate", "api_token", "ok", "已轮换 API Token");
+            notify::send_async(
+                ctx.store.clone(),
+                notify::Severity::High,
+                "config_change",
+                "HomeWAF API Token 已轮换".to_string(),
+                "请及时更新 Certd 或第三方部署脚本中的 Token".to_string(),
+            );
+            Json(serde_json::json!({"ok": true, "token": token})).into_response()
+        }
         Err(e) => internal(e).into_response(),
     }
 }
 
-fn random_token() -> String {
+/// 生成高熵随机令牌（fail-closed：系统随机源不可用时直接报错，绝不退回可预测时间戳）。
+fn random_token() -> Result<String, String> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut buf = [0u8; 32];
-    if SystemRandom::new().fill(&mut buf).is_err() {
-        // 系统随机数不可用属于极端情况，用时间戳兜底而不是写入空 token
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        return format!("{nanos:032x}");
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+    SystemRandom::new()
+        .fill(&mut buf)
+        .map_err(|_| "系统安全随机源不可用，已拒绝生成令牌".to_string())?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// 校验第三方请求头里的 API Token。
-fn api_token_ok(state: &AdminState, headers: &HeaderMap) -> bool {
+/// 校验第三方请求头里的 API Token（常量时间比较 + 可选来源网段限制 + 审计日志）。
+fn api_token_ok_with_peer(
+    state: &AdminState,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    path: &str,
+) -> bool {
+    let real_ip = state.shared.load_full().real_ip.clone();
+    let caller = source_ip(&real_ip, headers, peer).or(peer);
+    let caller_str = caller.map(|i| i.to_string()).unwrap_or_default();
+    let sec = load_admin_security(&state.store);
+
+    if !sec.api_token_allowed_cidrs.is_empty() {
+        let allowed = caller.is_some_and(|ip| {
+            sec.api_token_allowed_cidrs
+                .iter()
+                .filter_map(|s| s.trim().parse::<ipnet::IpNet>().ok())
+                .any(|net| net.contains(&ip))
+        });
+        if !allowed {
+            record_audit(
+                state,
+                "api_token",
+                &caller_str,
+                "open_api_auth",
+                path,
+                "denied",
+                "来源 IP 不在 api_token_allowed_cidrs 白名单内",
+            );
+            notify::send_async(
+                state.store.clone(),
+                notify::Severity::High,
+                "auth_token_failure",
+                "开放 API 拒绝非白名单来源".to_string(),
+                format!("路径：{path}，来源 IP：{caller_str}"),
+            );
+            return false;
+        }
+    }
+
     let Ok(Some(expected)) = state.store.get_setting::<String>(API_TOKEN_KEY) else {
+        record_audit(
+            state,
+            "api_token",
+            &caller_str,
+            "open_api_auth",
+            path,
+            "denied",
+            "未配置 API Token",
+        );
         return false;
     };
     let expected = expected.trim();
     if expected.is_empty() {
         return false;
     }
-    headers
+    let ok = headers
         .get("x-slce-api-token")
         .and_then(|v| v.to_str().ok())
-        .map(|t| t.trim() == expected)
-        .unwrap_or(false)
+        .map(|t| ct_eq(t.trim().as_bytes(), expected.as_bytes()))
+        .unwrap_or(false);
+    if !ok {
+        record_audit(
+            state,
+            "api_token",
+            &caller_str,
+            "open_api_auth",
+            path,
+            "denied",
+            "API Token 缺失或不匹配",
+        );
+        notify::send_async(
+            state.store.clone(),
+            notify::Severity::High,
+            "auth_token_failure",
+            "开放 API Token 鉴权失败".to_string(),
+            format!("路径：{path}，来源 IP：{caller_str}"),
+        );
+    }
+    ok
+}
+
+// ============================================================
+// 安全策略 / 审计日志 / 告警通知 / 应急熔断
+// ============================================================
+
+async fn get_admin_security(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    let sec = load_admin_security(&ctx.store);
+    let active_sessions = ctx.sessions.lock().map(|s| s.len()).unwrap_or(0);
+    Json(serde_json::json!({
+        "require_totp_everywhere": sec.require_totp_everywhere,
+        "session_ttl_secs": sec.session_ttl_secs,
+        "session_idle_secs": sec.session_idle_secs,
+        "api_token_allowed_cidrs": sec.api_token_allowed_cidrs,
+        "active_sessions": active_sessions,
+    }))
+    .into_response()
+}
+
+async fn put_admin_security(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(mut cfg): Json<AdminSecurityConfig>,
+) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    cfg.api_token_allowed_cidrs = cfg
+        .api_token_allowed_cidrs
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Err(e) = validate_admin_security(&cfg) {
+        return text(StatusCode::BAD_REQUEST, e);
+    }
+    if let Err(e) = ctx
+        .store
+        .set_setting(ADMIN_SECURITY_KEY, &cfg, homewaf_acl::now_unix())
+    {
+        return internal(e).into_response();
+    }
+    record_audit(
+        &ctx,
+        "admin",
+        "",
+        "admin_security_update",
+        "admin_security",
+        "ok",
+        &format!(
+            "totp_all={}, ttl={}s, idle={}s, token_cidrs={}",
+            cfg.require_totp_everywhere,
+            cfg.session_ttl_secs,
+            cfg.session_idle_secs,
+            cfg.api_token_allowed_cidrs.len()
+        ),
+    );
+    notify::send_async(
+        ctx.store.clone(),
+        notify::Severity::High,
+        "config_change",
+        "控制台安全策略已更新".to_string(),
+        format!(
+            "全来源 TOTP：{}，会话有效期：{}s",
+            cfg.require_totp_everywhere, cfg.session_ttl_secs
+        ),
+    );
+    Json(serde_json::json!({"ok": true})).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AuditListQuery {
+    since: Option<i64>,
+    action: Option<String>,
+    result: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_audit_logs(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Query(q): Query<AuditListQuery>,
+) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    let query = homewaf_store::AuditQuery {
+        since: q.since,
+        action: q.action,
+        result: q.result,
+        keyword: q.q,
+        limit: q.limit.unwrap_or(100),
+        offset: q.offset.unwrap_or(0),
+    };
+    match ctx.store.query_audit_logs(&query) {
+        Ok((items, total)) => Json(serde_json::json!({
+            "items": items,
+            "total": total,
+        }))
+        .into_response(),
+        Err(e) => internal(e).into_response(),
+    }
+}
+
+async fn get_notify(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    let cfg = notify::load_config(&ctx.store);
+    Json(cfg.masked()).into_response()
+}
+
+async fn put_notify(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(incoming): Json<notify::NotifyConfig>,
+) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    let mut cfg = notify::load_config(&ctx.store);
+    cfg.merge_from(&incoming);
+    if let Err(e) = notify::validate_config(&cfg) {
+        return text(StatusCode::BAD_REQUEST, e);
+    }
+    if let Err(e) = ctx
+        .store
+        .set_setting(notify::NOTIFY_SETTING_KEY, &cfg, homewaf_acl::now_unix())
+    {
+        return internal(e).into_response();
+    }
+    record_audit(
+        &ctx,
+        "admin",
+        "",
+        "notify_update",
+        "notify",
+        "ok",
+        &format!("enabled={}, channel={}", cfg.enabled, cfg.channel),
+    );
+    Json(serde_json::json!({"ok": true, "config": cfg.masked()})).into_response()
+}
+
+async fn test_notify(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    body: Option<Json<notify::NotifyConfig>>,
+) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    let mut cfg = notify::load_config(&ctx.store);
+    if let Some(Json(incoming)) = body {
+        cfg.merge_from(&incoming);
+    }
+    let res = tokio::task::spawn_blocking(move || notify::send_test(&cfg)).await;
+    match res {
+        Ok(Ok(())) => {
+            record_audit(&ctx, "admin", "", "notify_test", "notify", "ok", "测试告警发送成功");
+            Json(serde_json::json!({"ok": true})).into_response()
+        }
+        Ok(Err(e)) => text(StatusCode::BAD_REQUEST, e),
+        Err(e) => internal(format!("测试任务异常：{e}")).into_response(),
+    }
+}
+
+async fn get_lockdown(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    let cfg = ctx
+        .store
+        .get_setting::<homewaf_config::LockdownConfig>(LOCKDOWN_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    Json(cfg).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct LockdownInput {
+    enabled: bool,
+    #[serde(default)]
+    allow_cidrs: Option<Vec<String>>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn set_lockdown(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    Json(input): Json<LockdownInput>,
+) -> Response {
+    if !authorized(&ctx, &headers) {
+        return unauthorized();
+    }
+    let mut cfg = ctx
+        .store
+        .get_setting::<homewaf_config::LockdownConfig>(LOCKDOWN_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let old = cfg.clone();
+    if let Some(cidrs) = input.allow_cidrs {
+        let cleaned: Vec<String> = cidrs
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for c in &cleaned {
+            if let Err(e) = c.parse::<ipnet::IpNet>() {
+                return text(StatusCode::BAD_REQUEST, format!("白名单网段 `{c}` 非法：{e}"));
+            }
+        }
+        if input.enabled && cleaned.is_empty() {
+            return text(
+                StatusCode::BAD_REQUEST,
+                "开启应急熔断时必须至少保留一个白名单网段（内网/VPN）",
+            );
+        }
+        cfg.allow_cidrs = cleaned;
+    }
+    if let Some(reason) = input.reason {
+        cfg.reason = reason.trim().to_string();
+    }
+    cfg.enabled = input.enabled;
+    cfg.activated_at = if input.enabled {
+        Some(homewaf_acl::now_unix())
+    } else {
+        None
+    };
+
+    let now = homewaf_acl::now_unix();
+    if let Err(e) = ctx.store.set_setting(LOCKDOWN_KEY, &cfg, now) {
+        return internal(e).into_response();
+    }
+    if let Err(e) = reload_state(&ctx) {
+        let _ = ctx.store.set_setting(LOCKDOWN_KEY, &old, now);
+        return internal(format!("熔断切换失败并已回滚：{e}")).into_response();
+    }
+    let detail = if cfg.enabled {
+        format!(
+            "已开启应急熔断（白名单 {} 段）{}",
+            cfg.allow_cidrs.len(),
+            if cfg.reason.is_empty() {
+                String::new()
+            } else {
+                format!("，原因：{}", cfg.reason)
+            }
+        )
+    } else {
+        "已解除应急熔断，恢复正常转发".to_string()
+    };
+    record_audit(&ctx, "admin", "", "lockdown_toggle", "lockdown", "ok", &detail);
+    notify::send_async(
+        ctx.store.clone(),
+        notify::Severity::Critical,
+        "lockdown",
+        if cfg.enabled {
+            "HomeWAF 应急熔断已开启".to_string()
+        } else {
+            "HomeWAF 应急熔断已解除".to_string()
+        },
+        detail,
+    );
+    Json(cfg).into_response()
 }
 
 fn slce_ok(data: serde_json::Value) -> Response {
@@ -6850,9 +7608,10 @@ struct SlcePageQuery {
 async fn slce_list_certs(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
+    ext: axum::http::Extensions,
     Query(q): Query<SlcePageQuery>,
 ) -> Response {
-    if !api_token_ok(&ctx, &headers) {
+    if !api_token_ok_with_peer(&ctx, &headers, peer_from_ext(&ext), "/api/CertAPI") {
         return slce_err(
             StatusCode::UNAUTHORIZED,
             "API Token 未配置或无效，请先在「证书管理」页生成",
@@ -6883,9 +7642,10 @@ async fn slce_list_certs(
 async fn slce_delete_cert(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
+    ext: axum::http::Extensions,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    if !api_token_ok(&ctx, &headers) {
+    if !api_token_ok_with_peer(&ctx, &headers, peer_from_ext(&ext), "/api/CertAPI") {
         return slce_err(
             StatusCode::UNAUTHORIZED,
             "API Token 未配置或无效，请先在「证书管理」页生成",
@@ -6906,8 +7666,13 @@ struct ParsedUpload {
 }
 
 /// 雷池兼容：`POST /api/UploadSSLCertAPI`（multipart 或 JSON）
-async fn slce_upload_cert(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
-    if !api_token_ok(&ctx, &headers) {
+async fn slce_upload_cert(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    body: Bytes,
+) -> Response {
+    if !api_token_ok_with_peer(&ctx, &headers, peer_from_ext(&ext), "/api/UploadSSLCertAPI") {
         return slce_err(
             StatusCode::UNAUTHORIZED,
             "API Token 未配置或无效，请先在「证书管理」页生成",
@@ -6930,8 +7695,12 @@ fn open_unauthorized() -> Response {
 }
 
 /// 雷池兼容：`GET /api/open/health`（主从同步与脚本探活）
-async fn open_health(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
-    if !api_token_ok(&ctx, &headers) {
+async fn open_health(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    if !api_token_ok_with_peer(&ctx, &headers, peer_from_ext(&ext), "/api/open/health") {
         return open_unauthorized();
     }
     slce_ok(serde_json::json!({
@@ -6972,8 +7741,12 @@ fn cert_detail(row: &CertificateRow) -> serde_json::Value {
 }
 
 /// 雷池兼容：`GET /api/open/cert`（列表，`data.nodes`）
-async fn open_list_certs(State(ctx): State<Ctx>, headers: HeaderMap) -> Response {
-    if !api_token_ok(&ctx, &headers) {
+async fn open_list_certs(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    if !api_token_ok_with_peer(&ctx, &headers, peer_from_ext(&ext), "/api/open/cert") {
         return open_unauthorized();
     }
     let rows = match ctx.store.list_certificates() {
@@ -6989,9 +7762,10 @@ async fn open_list_certs(State(ctx): State<Ctx>, headers: HeaderMap) -> Response
 async fn open_get_cert(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
+    ext: axum::http::Extensions,
     Path(id): Path<i64>,
 ) -> Response {
-    if !api_token_ok(&ctx, &headers) {
+    if !api_token_ok_with_peer(&ctx, &headers, peer_from_ext(&ext), "/api/open/cert/{id}") {
         return open_unauthorized();
     }
     match ctx.store.get_certificate(id) {
@@ -7005,9 +7779,10 @@ async fn open_get_cert(
 async fn open_delete_cert(
     State(ctx): State<Ctx>,
     headers: HeaderMap,
+    ext: axum::http::Extensions,
     Path(id): Path<i64>,
 ) -> Response {
-    if !api_token_ok(&ctx, &headers) {
+    if !api_token_ok_with_peer(&ctx, &headers, peer_from_ext(&ext), "/api/open/cert/{id}") {
         return open_unauthorized();
     }
     match delete_cert_inner(&ctx, id) {
@@ -7105,8 +7880,13 @@ fn find_cert_by_primary_domain(ctx: &AdminState, cert_pem: &str) -> Option<i64> 
 }
 
 /// 雷池兼容：`POST /api/open/cert`（新增或按域名续期更新）
-async fn open_upsert_cert(State(ctx): State<Ctx>, headers: HeaderMap, body: Bytes) -> Response {
-    if !api_token_ok(&ctx, &headers) {
+async fn open_upsert_cert(
+    State(ctx): State<Ctx>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    body: Bytes,
+) -> Response {
+    if !api_token_ok_with_peer(&ctx, &headers, peer_from_ext(&ext), "/api/open/cert") {
         return open_unauthorized();
     }
     let upload = match parse_open_cert_upload(&headers, &body) {
@@ -7381,6 +8161,7 @@ mod tests {
             custom_rules: Vec::new(),
             ip_groups: Default::default(),
             tamper: Vec::new(),
+            lockdown: Default::default(),
         }
     }
 
@@ -8105,11 +8886,14 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("x-real-ip", "8.8.8.8".parse().unwrap());
         h.insert("x-forwarded-for", "10.0.0.1, 9.9.9.9".parse().unwrap());
-        assert_eq!(source_ip(&cfg, &h), Some("8.8.8.8".parse().unwrap()));
+        assert_eq!(source_ip(&cfg, &h, None), Some("8.8.8.8".parse().unwrap()));
 
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-for", "10.0.0.1, 203.0.113.9".parse().unwrap());
-        assert_eq!(source_ip(&cfg, &h), Some("203.0.113.9".parse().unwrap()));
+        assert_eq!(
+            source_ip(&cfg, &h, None),
+            Some("203.0.113.9".parse().unwrap())
+        );
 
         // 系统设置里换成自定义头后，admin 也跟着换
         let cfg = RealIpConfig {
@@ -8119,7 +8903,86 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("x-real-ip", "8.8.8.8".parse().unwrap());
         h.insert("x-company-real-ip", "198.51.100.7".parse().unwrap());
-        assert_eq!(source_ip(&cfg, &h), Some("198.51.100.7".parse().unwrap()));
+        assert_eq!(
+            source_ip(&cfg, &h, None),
+            Some("198.51.100.7".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn source_ip_rejects_spoofed_headers_from_untrusted_peer() {
+        let cfg = RealIpConfig {
+            trusted_proxies: vec!["10.0.0.1/32".parse().unwrap()],
+            trust_private_source: false,
+            trust_any_source: false,
+            ..Default::default()
+        };
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
+        h.insert("x-real-ip", "10.0.0.5".parse().unwrap());
+
+        // 公网直连伪造内网头：必须忽略并回退到真实 peer，杜绝绕过 TOTP 与防爆破锁定
+        let attacker: IpAddr = "203.0.113.55".parse().unwrap();
+        assert_eq!(source_ip(&cfg, &h, Some(attacker)), Some(attacker));
+        assert!(!is_lan(source_ip(&cfg, &h, Some(attacker))));
+
+        // 来自可信反代的请求则正常还原真实客户端 IP
+        let trusted: IpAddr = "10.0.0.1".parse().unwrap();
+        assert_eq!(
+            source_ip(&cfg, &h, Some(trusted)),
+            Some("10.0.0.5".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn api_token_enforces_allowed_cidrs_and_logs_failures() {
+        let st = state();
+        st.store
+            .set_setting(API_TOKEN_KEY, &"deadbeef".to_string(), 100)
+            .unwrap();
+        st.store
+            .set_setting(
+                ADMIN_SECURITY_KEY,
+                &AdminSecurityConfig {
+                    api_token_allowed_cidrs: vec!["10.0.0.14/32".to_string()],
+                    ..Default::default()
+                },
+                100,
+            )
+            .unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("x-slce-api-token", "deadbeef".parse().unwrap());
+
+        assert!(api_token_ok_with_peer(
+            &st,
+            &h,
+            Some("10.0.0.14".parse().unwrap()),
+            "/api/open/cert"
+        ));
+        assert!(!api_token_ok_with_peer(
+            &st,
+            &h,
+            Some("10.0.0.99".parse().unwrap()),
+            "/api/open/cert"
+        ));
+        let mut bad = HeaderMap::new();
+        bad.insert("x-slce-api-token", "wrong".parse().unwrap());
+        assert!(!api_token_ok_with_peer(
+            &st,
+            &bad,
+            Some("10.0.0.14".parse().unwrap()),
+            "/api/open/cert"
+        ));
+        let (audits, total) = st
+            .store
+            .query_audit_logs(&homewaf_store::AuditQuery {
+                result: Some("denied".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(total, 2);
+        assert!(audits.iter().all(|a| !a.detail.contains("deadbeef")));
     }
 
     // ============================================================

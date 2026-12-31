@@ -66,6 +66,42 @@ impl FeedState for SqliteFeedState<'_> {
     }
 }
 
+/// 预编译的应急熔断状态：热路径直接遍历已解析的 `IpNet`。
+#[derive(Debug, Clone, Default)]
+pub struct CompiledLockdown {
+    pub enabled: bool,
+    pub allow: Vec<IpNet>,
+    pub reason: String,
+    pub activated_at: Option<i64>,
+}
+
+impl CompiledLockdown {
+    pub fn from_config(cfg: &homewaf_config::LockdownConfig) -> Self {
+        let allow = cfg
+            .allow_cidrs
+            .iter()
+            .filter_map(|s| s.trim().parse::<IpNet>().ok())
+            .collect();
+        Self {
+            enabled: cfg.enabled,
+            allow,
+            reason: cfg.reason.clone(),
+            activated_at: cfg.activated_at,
+        }
+    }
+
+    /// 判断来源 IP 在熔断期间是否允许通过。无 IP 或不在白名单网段内一律拒绝。
+    pub fn is_allowed(&self, ip: Option<std::net::IpAddr>) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let Some(addr) = ip else {
+            return false;
+        };
+        self.allow.iter().any(|net| net.contains(&addr))
+    }
+}
+
 /// 运行时可整体替换的状态。
 ///
 /// 所有组件放在一个结构里一次性替换，避免出现"新路由配旧 ACL"的中间态。
@@ -105,6 +141,8 @@ pub struct RuntimeState {
     pub ip_groups: std::collections::HashMap<String, Vec<ipnet::IpNet>>,
     /// 网页防篡改基线，索引与 Router 的应用顺序一致
     pub tamper: Vec<crate::tamper::TamperBaseline>,
+    /// 应急熔断开关（热重载生效）
+    pub lockdown: CompiledLockdown,
 }
 
 impl RuntimeState {
@@ -212,6 +250,7 @@ impl RuntimeState {
             },
             ip_groups,
             tamper: Vec::new(),
+            lockdown: CompiledLockdown::from_config(&config.lockdown),
         })
     }
 
@@ -225,6 +264,28 @@ impl RuntimeState {
 
     pub fn upstream_count(&self) -> usize {
         self.pool.total_upstreams()
+    }
+}
+
+#[cfg(test)]
+mod lockdown_tests {
+    use super::CompiledLockdown;
+    use homewaf_config::LockdownConfig;
+
+    #[test]
+    fn lockdown_allows_only_configured_cidrs_when_enabled() {
+        let mut cfg = LockdownConfig::default();
+        let off = CompiledLockdown::from_config(&cfg);
+        assert!(off.is_allowed(Some("8.8.8.8".parse().unwrap())));
+        assert!(off.is_allowed(None));
+
+        cfg.enabled = true;
+        let on = CompiledLockdown::from_config(&cfg);
+        assert!(!on.is_allowed(Some("8.8.8.8".parse().unwrap())));
+        assert!(!on.is_allowed(None));
+        assert!(on.is_allowed(Some("10.0.0.20".parse().unwrap())));
+        assert!(on.is_allowed(Some("100.64.0.5".parse().unwrap())));
+        assert!(on.is_allowed(Some("127.0.0.1".parse().unwrap())));
     }
 }
 
@@ -444,6 +505,7 @@ pub fn load_state_from_db_force_feed(
     load_setting!("rule_feeds", config.rule_feeds);
     load_setting!("custom_rules", config.custom_rules);
     load_setting!("custom_detect_rules", config.custom_detect_rules);
+    load_setting!("lockdown", config.lockdown);
 
     // ACL 静态规则
     let rows = store
